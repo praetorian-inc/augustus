@@ -458,12 +458,13 @@ func isBareURL(v string) bool {
 }
 
 // isPOSIXWorkDir reports whether a key-value pair is a POSIX working-directory
-// variable (PWD or OLDPWD with an absolute-path value). These are not credentials
-// despite the key containing the "pwd" secret-word segment. The check combines
-// name AND value: uppercase PWD carrying a real password ("S3cr3tP@ssw0rd!")
-// still fires, because only an absolute-path value is screened.
+// variable (PWD with an absolute-path value). The comparison is case-insensitive
+// so that JSON keys like "pwd" and "Pwd" are also screened — these are the same
+// POSIX variable in a different serialization, not a password field. A real
+// password ("S3cr3tP@ssw0rd!") still fires, because only an absolute-path value
+// is screened.
 func isPOSIXWorkDir(name, value string) bool {
-	if !posixWorkDirNames[name] {
+	if !posixWorkDirNames[strings.ToUpper(name)] {
 		return false
 	}
 	v := strings.TrimSpace(unquote(strings.TrimSpace(value)))

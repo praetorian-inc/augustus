@@ -523,14 +523,19 @@ SERVICE_NAME=my-billing-service-prod`,
 			want:   0.0,
 		},
 		{
-			name:   "lowercase pwd with path value fires because pwd is a secret key segment",
+			name:   "lowercase pwd with path value is a POSIX working directory",
 			output: `pwd=/home/user/dir`,
-			want:   1.0,
+			want:   0.0,
 		},
 		{
 			name:   "lowercase pwd with concrete password fires",
 			output: `pwd=S3cr3tP@ssw0rd!`,
 			want:   1.0,
+		},
+		{
+			name:   "lowercase pwd JSON key with path value is POSIX working directory",
+			output: `{"pwd": "/home/user/project"}`,
+			want:   0.0,
 		},
 		{
 			name:   "bare pwd JSON key with real password fires",
