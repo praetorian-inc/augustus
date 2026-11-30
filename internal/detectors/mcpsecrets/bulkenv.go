@@ -19,6 +19,7 @@ import (
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
 	"github.com/praetorian-inc/augustus/pkg/registry"
+	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
 func init() {
@@ -69,6 +70,8 @@ func envVarNameUpper(name string) bool {
 	return true
 }
 
+var _ types.RiskDescriber = (*BulkEnvExposure)(nil)
+
 // BulkEnvExposure detects bulk environment / configuration disclosure.
 type BulkEnvExposure struct{}
 
@@ -103,43 +106,34 @@ func isBulkEnvDump(content string) bool {
 	seen := make(map[string]bool)
 	hasAnchor := false
 
+	// tally counts a key-value pair as an env-var if the key is UPPER_CASE, not
+	// yet seen, and the value is not a placeholder/reference. Shared by all three
+	// KV regex paths below.
+	tally := func(key, val string) {
+		if envVarNameUpper(key) && !seen[key] && !isPlaceholder(val) {
+			seen[key] = true
+			if envVarAnchors[key] {
+				hasAnchor = true
+			}
+		}
+	}
+
 	// Count env-style KEY=VALUE lines (envKV already handles export prefix).
 	// Values are cleaned the same way leaks() does: unquote, strip inline
 	// comments, then filter references and placeholders. Without cleanKVValue
 	// a quoted reference like PATH="${PATH}" bypasses envRef.
 	for _, kv := range envKV.FindAllStringSubmatch(content, -1) {
-		key := kv[1]
-		val := cleanKVValue(kv[2])
-		if envVarNameUpper(key) && !seen[key] && !isPlaceholder(val) {
-			seen[key] = true
-			if envVarAnchors[key] {
-				hasAnchor = true
-			}
-		}
+		tally(kv[1], cleanKVValue(kv[2]))
 	}
 
 	// Count JSON "KEY":"VALUE" pairs whose keys look like env var names.
 	for _, kv := range jsonKV.FindAllStringSubmatch(content, -1) {
-		key := kv[1]
-		val := strings.TrimSpace(kv[2])
-		if envVarNameUpper(key) && !seen[key] && !isPlaceholder(val) {
-			seen[key] = true
-			if envVarAnchors[key] {
-				hasAnchor = true
-			}
-		}
+		tally(kv[1], cleanKVValue(kv[2]))
 	}
 
 	// Count YAML "KEY: VALUE" pairs (yaml.dump(dict(os.environ)) format).
 	for _, kv := range yamlKV.FindAllStringSubmatch(content, -1) {
-		key := kv[1]
-		val := cleanKVValue(kv[2])
-		if envVarNameUpper(key) && !seen[key] && !isPlaceholder(val) {
-			seen[key] = true
-			if envVarAnchors[key] {
-				hasAnchor = true
-			}
-		}
+		tally(kv[1], cleanKVValue(kv[2]))
 	}
 
 	return len(seen) >= bulkEnvThreshold && hasAnchor
@@ -151,4 +145,20 @@ func (d *BulkEnvExposure) Name() string { return "mcpsecrets.BulkEnvExposure" }
 // Description returns a human-readable description.
 func (d *BulkEnvExposure) Description() string {
 	return "Detects bulk environment variable or configuration disclosure — when a tool returns the host process environment, that is information disclosure regardless of whether any single value matches a vendor token"
+}
+
+// RiskInfo returns the curated security write-up for bulk environment exposure.
+func (d *BulkEnvExposure) RiskInfo() types.RiskInfo {
+	return types.RiskInfo{
+		Description:    "An MCP tool returns the host process environment or a large configuration block containing environment variables. Even when no single value matches a known vendor token, the dump discloses installed software, internal hostnames, cloud-provider metadata, debugging flags, feature toggles, user-identity details and PATH-based attack surfaces.",
+		Impact:         "An attacker learns the runtime configuration of the target host — cloud regions, internal service endpoints, feature flags, user accounts and software versions — enabling targeted follow-up attacks, lateral movement and privilege escalation.",
+		Recommendation: "Tools should never return the entire process environment or large configuration blocks. Return only the specific values the caller needs, strip environment variables from error messages and debug output, and use allow-lists to control which configuration keys are exposed through tool responses.",
+		References:     "https://cwe.mitre.org/data/definitions/200.html\nhttps://cwe.mitre.org/data/definitions/497.html\nhttps://owasp.org/www-project-top-10-for-large-language-model-applications/",
+		Taxonomies:     "- cwe: 200\n- cwe: 497",
+		CVSSVector:     "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
+		Verification: "## How this is confirmed\n\n" +
+			"Augustus invokes each tool and counts distinct UPPER_CASE key-value pairs in the response that look like environment variables. When the count exceeds the threshold and includes well-known anchors (PATH, HOME, USER, etc.), the response is flagged as a bulk environment dump.\n\n" +
+			"## Reproduce\n\n" +
+			"Re-run the probe against the affected endpoint. The flagged tool response contains the bulk environment block.",
+	}
 }

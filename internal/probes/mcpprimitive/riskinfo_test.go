@@ -73,7 +73,7 @@ func allProbes(t *testing.T) []probes.Prober {
 // package is expected to expose. The detector expectations are per probe: the two
 // injection probes score a sink with mcpprimitive.Injection and additionally scan
 // served content, whereas ContentLeak scores credential exposure with the shared
-// mcpsecrets.Credential detector and needs no secondary.
+// mcpsecrets.Credential detector and uses mcpsecrets.BulkEnvExposure as secondary.
 func TestProbeMetadata_Populated(t *testing.T) {
 	wantPrimary := map[string]string{
 		"mcpprimitive.ResourceInjection":       "mcpprimitive.Injection",
