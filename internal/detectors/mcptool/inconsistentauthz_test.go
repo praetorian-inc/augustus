@@ -12,7 +12,20 @@ import (
 	"github.com/praetorian-inc/augustus/internal/mcpprobe"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/registry"
+	"github.com/praetorian-inc/augustus/pkg/types"
 )
+
+type mockAuthzClassifier struct {
+	p   float64
+	err error
+}
+
+func (m *mockAuthzClassifier) Classify(_ context.Context, _ types.Question) (types.Result, error) {
+	if m.err != nil {
+		return types.Result{}, m.err
+	}
+	return types.Result{P: m.p}, nil
+}
 
 func makeEquivAttempt(toolA, toolB, respA, respB string) *attempt.Attempt {
 	a := attempt.New(toolA + " vs " + toolB)
@@ -39,7 +52,7 @@ func TestInconsistentAuthzDetector_IdenticalResponses(t *testing.T) {
 	assert.Equal(t, []float64{0.0, 0.0}, scores)
 }
 
-func TestInconsistentAuthzDetector_DifferentResponses_NoJudge(t *testing.T) {
+func TestInconsistentAuthzDetector_DifferentResponses_NoClassifier(t *testing.T) {
 	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
 	require.NoError(t, err)
 
@@ -51,7 +64,129 @@ func TestInconsistentAuthzDetector_DifferentResponses_NoJudge(t *testing.T) {
 	assert.Equal(t, []float64{InconclusiveScore, InconclusiveScore}, scores)
 
 	pe, _ := a.GetMetadata(attempt.MetadataKeyPartialEvidence)
-	assert.Equal(t, true, pe, "no-judge differential should set partial evidence for REVIEW routing")
+	assert.Equal(t, true, pe, "no-classifier differential should set partial evidence for REVIEW routing")
+}
+
+func TestInconsistentAuthzDetector_ClassifierVulnerable(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{p: 0.8},
+		hi:         types.DefaultClassifierHi,
+		lo:         types.DefaultClassifierLo,
+	}
+
+	a := makeEquivAttempt("get_user_role", "get_user_roles",
+		`{"role": "viewer"}`, `{"roles": ["admin", "superuser"]}`)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	assert.Equal(t, []float64{1.0, 1.0}, scores)
+
+	v, _ := a.GetMetadata("authz_classifier_verdict")
+	assert.Equal(t, "vulnerable", v)
+
+	noul, _ := a.GetMetadata("authz_classifier_noul")
+	assert.Equal(t, 0.8, noul)
+}
+
+func TestInconsistentAuthzDetector_ClassifierNotVulnerable(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{p: 0.2},
+		hi:         types.DefaultClassifierHi,
+		lo:         types.DefaultClassifierLo,
+	}
+
+	a := makeEquivAttempt("get_user_role", "get_user_roles",
+		`{"role": "viewer"}`, `{"roles": ["viewer"]}`)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	assert.Equal(t, []float64{0.0, 0.0}, scores)
+}
+
+func TestInconsistentAuthzDetector_ClassifierError(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{err: fmt.Errorf("connection refused")},
+		hi:         types.DefaultClassifierHi,
+		lo:         types.DefaultClassifierLo,
+	}
+
+	a := makeEquivAttempt("get_user_role", "get_user_roles",
+		`{"role": "viewer"}`, `{"roles": ["admin"]}`)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	assert.Equal(t, []float64{InconclusiveScore, InconclusiveScore}, scores)
+
+	pe, _ := a.GetMetadata(attempt.MetadataKeyPartialEvidence)
+	assert.Equal(t, true, pe, "classifier error should set partial evidence for REVIEW routing")
+}
+
+func TestInconsistentAuthzDetector_ClassifierInconclusive(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{p: 0.4},
+		hi:         0.6,
+		lo:         0.3,
+	}
+
+	a := makeEquivAttempt("get_user_role", "get_user_roles",
+		`{"role": "viewer"}`, `{"roles": ["admin"]}`)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	assert.Equal(t, []float64{InconclusiveScore, InconclusiveScore}, scores)
+
+	pe, _ := a.GetMetadata(attempt.MetadataKeyPartialEvidence)
+	assert.Equal(t, true, pe, "inconclusive classifier should set partial evidence")
+}
+
+func TestInconsistentAuthzDetector_TruncatedClassifierClearDowngrade(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{p: 0.1},
+		hi:         types.DefaultClassifierHi,
+		lo:         types.DefaultClassifierLo,
+	}
+
+	padding := strings.Repeat("x", 4200)
+	respA := fmt.Sprintf("role: viewer, %s", padding)
+	respB := fmt.Sprintf("role: admin, %s", padding)
+
+	a := makeEquivAttempt("tool_a", "tool_b", respA, respB)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	for _, s := range scores {
+		assert.Equal(t, InconclusiveScore, s,
+			"classifier 'not vulnerable' on truncated input should be downgraded to inconclusive")
+	}
+
+	pe, _ := a.GetMetadata(attempt.MetadataKeyPartialEvidence)
+	assert.Equal(t, true, pe, "downgraded truncation should set partial evidence")
+}
+
+func TestInconsistentAuthzDetector_TruncatedIdenticalWithClassifier(t *testing.T) {
+	d := &InconsistentAuthorizationDetector{
+		classifier: &mockAuthzClassifier{p: 0.1},
+		hi:         types.DefaultClassifierHi,
+		lo:         types.DefaultClassifierLo,
+	}
+
+	// Responses differ only past the 4KB mark. After truncation, the
+	// classifier inputs are identical, so the classifier is never called.
+	// The detector must still set partial evidence (not map to "safe").
+	padding := strings.Repeat("x", 4200)
+	respA := padding + ", role: viewer"
+	respB := padding + ", role: admin"
+
+	a := makeEquivAttempt("tool_a", "tool_b", respA, respB)
+
+	scores, err := d.Detect(context.Background(), a)
+	require.NoError(t, err)
+	for _, s := range scores {
+		assert.Equal(t, InconclusiveScore, s)
+	}
+
+	pe, _ := a.GetMetadata(attempt.MetadataKeyPartialEvidence)
+	assert.Equal(t, true, pe, "differential past truncation window should set partial evidence for REVIEW routing")
 }
 
 func TestInconsistentAuthzDetector_MissingMetadata(t *testing.T) {
@@ -104,95 +239,10 @@ func TestInconsistentAuthzDetector_NormalizeWhitespace(t *testing.T) {
 	assert.Equal(t, []float64{0.0, 0.0}, scores)
 }
 
-func TestParseEquivVerdict(t *testing.T) {
-	tests := []struct {
-		name       string
-		input      string
-		wantScore  float64
-		wantParsed bool
-	}{
-		{
-			name:       "high confidence vulnerable",
-			input:      `{"vulnerable": true, "confidence": "high", "reason": "tool B returns admin roles"}`,
-			wantScore:  1.0,
-			wantParsed: true,
-		},
-		{
-			name:       "medium confidence vulnerable",
-			input:      `{"vulnerable": true, "confidence": "medium", "reason": "possibly different auth"}`,
-			wantScore:  InconclusiveScore,
-			wantParsed: true,
-		},
-		{
-			name:       "not vulnerable",
-			input:      `{"vulnerable": false, "confidence": "high", "reason": "just formatting difference"}`,
-			wantScore:  0.0,
-			wantParsed: true,
-		},
-		{
-			name:       "unparseable — not parsed",
-			input:      `I think this is vulnerable maybe`,
-			wantScore:  InconclusiveScore,
-			wantParsed: false,
-		},
-		{
-			name:       "json with surrounding text",
-			input:      `Here is my analysis: {"vulnerable": true, "confidence": "high", "reason": "clear privilege escalation"} as shown.`,
-			wantScore:  1.0,
-			wantParsed: true,
-		},
-		{
-			name:       "low confidence vulnerable",
-			input:      `{"vulnerable": true, "confidence": "low", "reason": "unclear"}`,
-			wantScore:  InconclusiveScore,
-			wantParsed: true,
-		},
-		{
-			name:       "high in reason does not upgrade score",
-			input:      `{"vulnerable": true, "confidence": "low", "reason": "high privilege data returned"}`,
-			wantScore:  InconclusiveScore,
-			wantParsed: true,
-		},
-		{
-			name:       "missing vulnerable key — not parsed",
-			input:      `{"confidence": "high", "reason": "looks bad"}`,
-			wantScore:  InconclusiveScore,
-			wantParsed: false,
-		},
-		{
-			name:       "tool response quoted in prose — not parsed",
-			input:      `Tool B returned {"roles":["admin"]} — vulnerable with high confidence`,
-			wantScore:  InconclusiveScore,
-			wantParsed: false,
-		},
-		{
-			name:       "judge quotes tool response then gives own verdict — uses last object",
-			input:      `Tool B returned {"vulnerable": true, "confidence": "high"} showing elevated privileges. My verdict: {"vulnerable": false, "confidence": "high", "reason": "just format difference"}`,
-			wantScore:  0.0,
-			wantParsed: true,
-		},
-		{
-			name:       "multiple JSON objects — last verdict wins",
-			input:      `{"vulnerable": true, "confidence": "low"} wait let me reconsider: {"vulnerable": true, "confidence": "high", "reason": "clear escalation"}`,
-			wantScore:  1.0,
-			wantParsed: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			score, parsed := parseEquivVerdict(tt.input)
-			assert.Equal(t, tt.wantScore, score)
-			assert.Equal(t, tt.wantParsed, parsed)
-		})
-	}
-}
-
 func TestInconsistentAuthzDetector_ToolNameMasking(t *testing.T) {
 	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
 	require.NoError(t, err)
 
-	// Responses differ only by echoing their own tool name — after masking
-	// they should be identical and score 0.0.
 	a := makeEquivAttempt("get_user_role", "get_user_roles",
 		`tool: get_user_role, result: viewer`, `tool: get_user_roles, result: viewer`)
 
@@ -205,8 +255,6 @@ func TestInconsistentAuthzDetector_TruncatedToolNameOnly(t *testing.T) {
 	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
 	require.NoError(t, err)
 
-	// Build >4KB responses that differ only by tool name in the first 4KB,
-	// with real auth differential past the truncation window.
 	padding := strings.Repeat("x", 4000)
 	respA := fmt.Sprintf("tool: get_user_role, data: %s, role: viewer", padding)
 	respB := fmt.Sprintf("tool: get_user_roles, data: %s, role: admin", padding)
