@@ -268,6 +268,28 @@ func TestInconsistentAuthzDetector_TruncatedToolNameOnly(t *testing.T) {
 	}
 }
 
+func TestInconsistentAuthzDetector_EnvVarOnly(t *testing.T) {
+	// When TYPESAFE_API_KEY is set but no classifier: YAML block, the
+	// constructor should still attempt to build a classifier (defaulting
+	// classifier_type to "typesafe"). With a bogus key it won't reach a
+	// real endpoint, but it should construct without error.
+	t.Setenv("TYPESAFE_API_KEY", "test-key-not-real")
+	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
+	require.NoError(t, err)
+	det := d.(*InconsistentAuthorizationDetector)
+	assert.NotNil(t, det.classifier, "TYPESAFE_API_KEY alone should enable the classifier")
+}
+
+func TestInconsistentAuthzDetector_UnknownClassifierType(t *testing.T) {
+	t.Setenv("TYPESAFE_API_KEY", "test-key-not-real")
+	d, err := NewInconsistentAuthorizationDetector(registry.Config{
+		"classifier_type": "unknown-vendor",
+	})
+	require.NoError(t, err)
+	det := d.(*InconsistentAuthorizationDetector)
+	assert.Nil(t, det.classifier, "unknown classifier_type should fall back to deterministic-only")
+}
+
 func TestInconsistentAuthzDetector_Name(t *testing.T) {
 	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
 	require.NoError(t, err)

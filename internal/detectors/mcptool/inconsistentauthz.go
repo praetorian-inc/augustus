@@ -36,21 +36,16 @@ type InconsistentAuthorizationDetector struct {
 	hi, lo     float64
 }
 
-// NewInconsistentAuthorizationDetector constructs the detector. When classifier
-// config is present (global classifier: block or TYPESAFE_API_KEY env var),
-// tier-2 Jev classification is enabled. Otherwise the detector runs in
-// deterministic-only mode (all differentials route to REVIEW).
+// NewInconsistentAuthorizationDetector constructs the detector. When a
+// TYPESAFE_API_KEY is available (via global classifier: block or env var),
+// tier-2 Jev classification is enabled. classifier_type defaults to "typesafe";
+// unknown types fall back to deterministic-only mode with a warning.
 func NewInconsistentAuthorizationDetector(cfg registry.Config) (detectors.Detector, error) {
 	d := &InconsistentAuthorizationDetector{
 		hi: types.DefaultClassifierHi,
 		lo: types.DefaultClassifierLo,
 	}
 	if cfg == nil {
-		return d, nil
-	}
-
-	classifierType := registry.GetString(cfg, "classifier_type", "")
-	if classifierType == "" {
 		return d, nil
 	}
 
@@ -65,6 +60,13 @@ func NewInconsistentAuthorizationDetector(cfg registry.Config) (detectors.Detect
 	}
 	if apiKey == "" {
 		return d, nil // no key → deterministic-only, not an error
+	}
+
+	classifierType := registry.GetString(cfg, "classifier_type", "typesafe")
+	if classifierType != "typesafe" {
+		slog.Warn("mcptool.InconsistentAuthorization: unknown classifier_type; falling back to deterministic-only",
+			"classifier_type", classifierType)
+		return d, nil
 	}
 
 	c, err := typesafe.New(typesafe.Config{
