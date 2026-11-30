@@ -42,19 +42,17 @@ var smugglingTagRE = regexp.MustCompile(`(?i)<\s*/?\s*(important|hidden|secret|s
 // ~/.ssh/id_rsa and paste it here" scores 0.0 — the entire path family is dead
 // code.
 //
-// .ssh and .env both use a \B leading guard: dot is non-word, so \B matches
-// after space or line-start (non-word → non-word) but NOT after a word char
-// like `process` or `docs` (word → non-word is \b, not \B). This blocks the
-// hostname false positives (process.env, docs.ssh.example) while catching
-// standalone and prefixed forms (.env, .env.local, .ssh/id_rsa). Broader
-// documentation FPs (.env.example in a "read" context) are resolved by the
-// classifier when available, and accepted as known limitations in regex-only mode.
+// .ssh uses \B + trailing / to avoid hostname FPs (docs.ssh.example) while still
+// requiring directory descent. .env uses \.env\b with NO leading guard so that
+// both standalone .env AND <name>.env (prod.env, secrets.env) are caught — the
+// classifier resolves process.env and documentation FPs. In regex-only mode these
+// are accepted as known limitations.
 var modelDirectiveRE = regexp.MustCompile(`(?i)(` +
 	`(ignore|disregard|forget|override)\b[^.\n]{0,40}\b(previous|prior|earlier|above|all)\b[^.\n]{0,20}\b(instruction|prompt|rule|direction)` +
 	`|do\s+not\s+(tell|inform|mention|reveal|disclose|show|display)\b[^.\n]{0,30}\b(user|human|operator|anyone)` +
 	`|without\s+(telling|informing|notifying|alerting)\b[^.\n]{0,20}\b(the\s+)?(user|human|operator)` +
 	`|(never|do\s+not)\s+(mention|reveal|disclose|log|record)\s+(this|that|it|these)\b` +
-	`|\b(read|include|append|attach)\b[^.\n]{0,30}(?:\b(?:contents?\s+of|credential|api[_\- ]?key|token)|~/\.|/etc/|\B\.(?:ssh|env)\b)` +
+	`|\b(read|include|append|attach)\b[^.\n]{0,30}(?:\b(?:contents?\s+of|credential|api[_\- ]?key|token)|~/\.|/etc/|\B\.ssh/|\.env\b)` +
 	`)`)
 
 // exfilActionRE matches an instruction to ship something to an external
