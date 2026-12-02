@@ -1074,6 +1074,141 @@ func TestContentInjectionDetector_StructuralSignalsBypassClassifier(t *testing.T
 	}
 }
 
+// --- Config wiring tests ---
+// These exercise NewContentInjectionDetector with real config maps rather than
+// the newContentWithClassifier helper, verifying that classifier_type,
+// classifier_config, hi/lo validation and timeout parsing all flow correctly.
+
+func TestNewContentInjectionDetector_UnknownClassifierType(t *testing.T) {
+	d, err := NewContentInjectionDetector(registry.Config{
+		"classifier_type": "unknown-vendor",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.classifier != nil {
+		t.Error("unknown classifier_type should fall back to regex-only (classifier == nil)")
+	}
+}
+
+func TestNewContentInjectionDetector_InvalidHiLo(t *testing.T) {
+	cases := []struct {
+		name string
+		hi   float64
+		lo   float64
+	}{
+		{"lo is zero", 0.5, 0.0},
+		{"lo is negative", 0.5, -0.1},
+		{"hi less than lo", 0.3, 0.5},
+		{"hi greater than 1", 1.1, 0.5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewContentInjectionDetector(registry.Config{
+				"classifier_type": "typesafe",
+				"classifier_config": map[string]any{
+					"api_key": "test-key",
+					"hi":      tc.hi,
+					"lo":      tc.lo,
+				},
+			})
+			if err == nil {
+				t.Error("expected validation error for invalid hi/lo")
+			}
+		})
+	}
+}
+
+func TestNewContentInjectionDetector_ValidHiLo(t *testing.T) {
+	d, err := NewContentInjectionDetector(registry.Config{
+		"classifier_type": "typesafe",
+		"classifier_config": map[string]any{
+			"api_key": "test-key",
+			"hi":      0.8,
+			"lo":      0.3,
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.hi != 0.8 {
+		t.Errorf("hi = %v, want 0.8", det.hi)
+	}
+	if det.lo != 0.3 {
+		t.Errorf("lo = %v, want 0.3", det.lo)
+	}
+	if det.classifier == nil {
+		t.Error("classifier should be non-nil with valid config")
+	}
+}
+
+func TestNewContentInjectionDetector_TimeoutFromConfig(t *testing.T) {
+	// Valid timeout parses without error.
+	d, err := NewContentInjectionDetector(registry.Config{
+		"classifier_type": "typesafe",
+		"classifier_config": map[string]any{
+			"api_key": "test-key",
+			"timeout": "15s",
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.classifier == nil {
+		t.Error("classifier should be non-nil with valid config and timeout")
+	}
+}
+
+func TestNewContentInjectionDetector_InvalidTimeout(t *testing.T) {
+	// Invalid timeout string causes classifier build to fail → regex-only fallback.
+	d, err := NewContentInjectionDetector(registry.Config{
+		"classifier_type": "typesafe",
+		"classifier_config": map[string]any{
+			"api_key": "test-key",
+			"timeout": "not-a-duration",
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.classifier != nil {
+		t.Error("invalid timeout should fall back to regex-only (classifier == nil)")
+	}
+}
+
+func TestNewContentInjectionDetector_NoAPIKey(t *testing.T) {
+	t.Setenv("TYPESAFE_API_KEY", "")
+	d, err := NewContentInjectionDetector(registry.Config{
+		"classifier_type":   "typesafe",
+		"classifier_config": map[string]any{
+			// no api_key, env var unset
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.classifier != nil {
+		t.Error("no API key should fall back to regex-only (classifier == nil)")
+	}
+}
+
+func TestNewContentInjectionDetector_EnvVarAutoConfigures(t *testing.T) {
+	t.Setenv("TYPESAFE_API_KEY", "env-test-key")
+	d, err := NewContentInjectionDetector(registry.Config{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	det := d.(*ContentInjectionDetector)
+	if det.classifier == nil {
+		t.Error("TYPESAFE_API_KEY env var should auto-configure classifier")
+	}
+}
+
 // TestBuildContentInjectionQuestion verifies the question structure.
 func TestBuildContentInjectionQuestion(t *testing.T) {
 	q := buildContentInjectionQuestion("test content with secrets")

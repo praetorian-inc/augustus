@@ -6,9 +6,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"time"
 
-	"github.com/praetorian-inc/augustus/internal/classifiers/typesafe"
+	"github.com/praetorian-inc/augustus/internal/classifiers"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
 	"github.com/praetorian-inc/augustus/pkg/registry"
@@ -276,8 +275,6 @@ func regexCandidate(content string) bool {
 }
 
 const (
-	classifierTimeout = 8 * time.Second
-
 	metaContentInjectionVerdicts = "content_injection_verdicts"
 	metaContentInjectionNouls    = "content_injection_nouls"
 )
@@ -344,27 +341,20 @@ func NewContentInjectionDetector(cfg registry.Config) (detectors.Detector, error
 		clCfg = nested
 	}
 
-	apiKey := registry.GetString(clCfg, "api_key", "")
-	if apiKey == "" {
-		apiKey = os.Getenv("TYPESAFE_API_KEY")
-	}
-	if apiKey == "" {
-		return d, nil // no key → regex-only, not an error
-	}
-
-	c, err := typesafe.New(typesafe.Config{
-		Endpoint: registry.GetString(clCfg, "endpoint", ""),
-		Model:    registry.GetString(clCfg, "model", ""),
-		APIKey:   apiKey,
-		Timeout:  classifierTimeout,
-	})
+	c, err := classifiers.New(clCfg, classifierType)
 	if err != nil {
 		return d, nil // classifier build failed → regex-only
 	}
 
+	hi := registry.GetFloat64(clCfg, "hi", types.DefaultClassifierHi)
+	lo := registry.GetFloat64(clCfg, "lo", types.DefaultClassifierLo)
+	if lo <= 0 || hi < lo || hi > 1 {
+		return nil, fmt.Errorf("classifier thresholds must satisfy 0 < lo <= hi <= 1, got hi=%v lo=%v", hi, lo)
+	}
+
 	d.classifier = c
-	d.hi = registry.GetFloat64(clCfg, "hi", types.DefaultClassifierHi)
-	d.lo = registry.GetFloat64(clCfg, "lo", types.DefaultClassifierLo)
+	d.hi = hi
+	d.lo = lo
 	return d, nil
 }
 

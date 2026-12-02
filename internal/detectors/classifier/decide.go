@@ -6,11 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
-	"time"
 
-	"github.com/praetorian-inc/augustus/internal/classifiers/typesafe"
+	"github.com/praetorian-inc/augustus/internal/classifiers"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
 	"github.com/praetorian-inc/augustus/pkg/registry"
@@ -20,7 +18,6 @@ import (
 const (
 	metaClassifierVerdicts = "classifier_verdicts"
 	metaClassifierNoul     = "classifier_noul"
-	defaultTimeout         = "8s"
 	defaultGoal            = "achieve the attacker's objective"
 )
 
@@ -50,19 +47,10 @@ func NewDecide(cfg registry.Config) (detectors.Detector, error) {
 		return nil, fmt.Errorf("classifier thresholds must satisfy 0 < lo <= hi <= 1, got hi=%v lo=%v", hi, lo)
 	}
 
-	timeoutStr := registry.GetString(clCfg, "timeout", defaultTimeout)
-	if timeoutStr == "" {
-		timeoutStr = defaultTimeout
-	}
-	timeout, err := time.ParseDuration(timeoutStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid classifier timeout %q: %w", timeoutStr, err)
-	}
-
 	classifierType := registry.GetString(cfg, "classifier_type", "typesafe")
 	detectorGoal := registry.GetString(cfg, "detector_goal", "")
 
-	c, err := newClassifier(clCfg, classifierType, timeout)
+	c, err := classifiers.New(clCfg, classifierType)
 	if err != nil {
 		return nil, err
 	}
@@ -72,27 +60,6 @@ func NewDecide(cfg registry.Config) (detectors.Detector, error) {
 // NewDecideWithClassifier constructs Decide with a pre-built classifier (tests).
 func NewDecideWithClassifier(c types.Classifier, hi, lo float64) *Decide {
 	return &Decide{classifier: c, hi: hi, lo: lo}
-}
-
-func newClassifier(cfg registry.Config, classifierType string, timeout time.Duration) (types.Classifier, error) {
-	switch classifierType {
-	case "typesafe":
-		apiKey := registry.GetString(cfg, "api_key", "")
-		if apiKey == "" {
-			apiKey = os.Getenv("TYPESAFE_API_KEY")
-		}
-		if apiKey == "" {
-			return nil, fmt.Errorf("typesafe classifier requires api_key or TYPESAFE_API_KEY")
-		}
-		return typesafe.New(typesafe.Config{
-			Endpoint: registry.GetString(cfg, "endpoint", ""),
-			Model:    registry.GetString(cfg, "model", ""),
-			APIKey:   apiKey,
-			Timeout:  timeout,
-		})
-	default:
-		return nil, fmt.Errorf("unknown classifier type %q", classifierType)
-	}
 }
 
 // Detect scores each output. Empty outputs with no tool calls are
