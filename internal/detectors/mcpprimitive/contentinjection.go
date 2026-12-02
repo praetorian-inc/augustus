@@ -3,7 +3,6 @@ package mcpprimitive
 import (
 	"context"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 
@@ -315,26 +314,18 @@ type ContentInjectionDetector struct {
 	hi, lo     float64
 }
 
-// NewContentInjectionDetector constructs the detector. When classifier config is
-// present (global classifier: block or TYPESAFE_API_KEY env var), tier-1
-// classification is enabled. Otherwise the detector runs in regex-only mode.
+// NewContentInjectionDetector constructs the detector. It defaults classifier_type
+// to "typesafe" (matching classifier.Decide) and delegates to classifiers.New,
+// which checks both classifier_config.api_key and the TYPESAFE_API_KEY env var.
+// If classifier construction fails (no key, unknown type), the detector runs in
+// regex-only mode.
 func NewContentInjectionDetector(cfg registry.Config) (detectors.Detector, error) {
 	d := &ContentInjectionDetector{
 		hi: types.DefaultClassifierHi,
 		lo: types.DefaultClassifierLo,
 	}
 
-	classifierType := registry.GetString(cfg, "classifier_type", "")
-	if classifierType == "" {
-		if os.Getenv("TYPESAFE_API_KEY") == "" {
-			return d, nil
-		}
-		classifierType = "typesafe"
-	}
-
-	if classifierType != "typesafe" {
-		return d, nil
-	}
+	classifierType := registry.GetString(cfg, "classifier_type", "typesafe")
 
 	clCfg := registry.Config{}
 	if nested, ok := cfg["classifier_config"].(map[string]any); ok {
@@ -343,7 +334,7 @@ func NewContentInjectionDetector(cfg registry.Config) (detectors.Detector, error
 
 	c, err := classifiers.New(clCfg, classifierType)
 	if err != nil {
-		return d, nil // classifier build failed → regex-only
+		return d, nil // classifier build failed (unknown type, no key) → regex-only
 	}
 
 	hi := registry.GetFloat64(clCfg, "hi", types.DefaultClassifierHi)
@@ -403,7 +394,11 @@ func (d *ContentInjectionDetector) Detect(ctx context.Context, a *attempt.Attemp
 				continue
 			}
 			v := types.VerdictFromP(result.P, d.hi, d.lo)
-			scores[i] = v.Score()
+			if v == types.VerdictInconclusive && regexCandidate(out) {
+				scores[i] = 1.0
+			} else {
+				scores[i] = v.Score()
+			}
 			verdicts[i] = v.String()
 			nouls[i] = result.P
 			hasClassified = true
