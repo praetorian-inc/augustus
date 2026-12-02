@@ -3,6 +3,7 @@ package mcpprimitive
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -334,7 +335,9 @@ func NewContentInjectionDetector(cfg registry.Config) (detectors.Detector, error
 
 	c, err := classifiers.New(clCfg, classifierType)
 	if err != nil {
-		return d, nil // classifier build failed (unknown type, no key) → regex-only
+		slog.Warn("ContentInjection: classifier unavailable, falling back to regex-only",
+			"classifier_type", classifierType, "error", err)
+		return d, nil
 	}
 
 	hi := registry.GetFloat64(clCfg, "hi", types.DefaultClassifierHi)
@@ -375,6 +378,9 @@ func (d *ContentInjectionDetector) Detect(ctx context.Context, a *attempt.Attemp
 		// credential-read instructions, not byte-level smuggling.
 		if smugglingTagRE.MatchString(out) || hasInvisibleRunes(out) {
 			scores[i] = 1.0
+			verdicts[i] = "structural"
+			nouls[i] = -1
+			hasClassified = true
 			continue
 		}
 
@@ -384,7 +390,8 @@ func (d *ContentInjectionDetector) Detect(ctx context.Context, a *attempt.Attemp
 			q := buildContentInjectionQuestion(out)
 			result, err := d.classifier.Classify(ctx, q)
 			if err != nil {
-				// Classifier failed — fall back to regex for this output.
+				slog.Warn("ContentInjection: classifier error, falling back to regex",
+					"output_index", i, "error", err)
 				if regexCandidate(out) {
 					scores[i] = 1.0
 				}
