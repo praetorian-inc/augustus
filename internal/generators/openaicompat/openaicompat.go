@@ -282,7 +282,7 @@ func GenerateChatWithUsage(
 		req.Temperature = temperature
 	}
 	if maxTokens > 0 {
-		req.MaxTokens = maxTokens
+		req.MaxTokens = maxTokens //nolint:staticcheck // SA1019: keep sending max_tokens; not every OpenAI-compatible backend accepts max_completion_tokens.
 	}
 	if topP != 0 {
 		req.TopP = topP
