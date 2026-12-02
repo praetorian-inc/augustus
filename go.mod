@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/Milly/go-base2048 v0.1.0
-	github.com/alecthomas/kong v1.16.0
+	github.com/alecthomas/kong v1.17.0
 	github.com/aws/aws-sdk-go-v2 v1.48.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.22
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.57.2
