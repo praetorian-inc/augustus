@@ -368,7 +368,7 @@ func sendToolsListRequest(ctx context.Context, client *http.Client, endpoint str
 		return toolsListResult{err: fmt.Errorf("read response from %s: %w", endpoint, err)}
 	}
 	transcript := fmt.Sprintf("POST %s -> HTTP %d\nContent-Type: %s\n%s",
-		endpoint, resp.StatusCode, resp.Header.Get("Content-Type"), string(body))
+		endpoint, resp.StatusCode, resp.Header.Get("Content-Type"), truncBody(string(body)))
 
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 		switch resp.StatusCode {
