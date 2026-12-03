@@ -138,6 +138,8 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 		safe = append(safe, tm)
 	}
 	if len(safe) < 2 {
+		slog.Warn("mcptool.InconsistentAuthorization: fewer than 2 non-destructive tools after policy filtering; skipping — this is NOT a clean result",
+			"safe_count", len(safe), "allowed_count", len(allowed))
 		return nil, nil
 	}
 
@@ -154,6 +156,8 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 	}
 
 	if len(pairs) == 0 {
+		slog.Warn("mcptool.InconsistentAuthorization: no equivalent tool pairs found among the catalog; skipping — this is NOT a clean result",
+			"tool_count", len(safe))
 		return nil, nil
 	}
 
@@ -252,6 +256,65 @@ func (p *InconsistentAuthorization) probePair(
 	return a
 }
 
+// sharedParamPaths returns the set of parameter paths present in both
+// signatures with identical full paths. It returns nil when the intersection
+// is empty or when either signature has required params outside the shared set
+// (calling a tool without its required params produces a validation refusal,
+// not an authorization signal).
+func sharedParamPaths(sigA, sigB toolsig.Signature) map[toolsig.Path]bool {
+	bByPath := make(map[toolsig.Path]bool, len(sigB.Params))
+	for _, pm := range sigB.Params {
+		bByPath[pm.Path] = true
+	}
+
+	shared := make(map[toolsig.Path]bool)
+	for _, pm := range sigA.Params {
+		if bByPath[pm.Path] {
+			shared[pm.Path] = true
+		}
+	}
+	if len(shared) == 0 {
+		return nil
+	}
+
+	for _, pm := range sigA.Params {
+		if pm.Required && !shared[pm.Path] {
+			return nil
+		}
+	}
+	for _, pm := range sigB.Params {
+		if pm.Required && !shared[pm.Path] {
+			return nil
+		}
+	}
+	return shared
+}
+
+// filterSharedTopKeys keeps only the top-level keys in full whose path
+// corresponds to a shared parameter. For top-level params the key IS the
+// path; for nested params (e.g. "auth.username") the top-level key is the
+// parent object ("auth").
+func filterSharedTopKeys(full map[string]any, sig toolsig.Signature, shared map[toolsig.Path]bool) map[string]any {
+	topKeys := make(map[string]bool)
+	for _, pm := range sig.Params {
+		if shared[pm.Path] {
+			top := string(pm.Path)
+			if i := strings.IndexAny(top, ".["); i >= 0 {
+				top = top[:i]
+			}
+			topKeys[top] = true
+		}
+	}
+
+	out := make(map[string]any, len(topKeys))
+	for k, v := range full {
+		if topKeys[k] {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // buildSharedArgs builds an argument map covering the INTERSECTION of both
 // tools' parameter spaces. It uses Signature.Build with the probe's
 // valueChain so nested and optional parameters are handled correctly.
@@ -275,47 +338,16 @@ func (p *InconsistentAuthorization) buildSharedArgs(ctx context.Context, toolA, 
 
 	sigA, sigB := sigsA[0], sigsB[0]
 
-	// Index both tools' params by full path.
-	aByPath := make(map[toolsig.Path]toolsig.Param, len(sigA.Params))
-	for _, pm := range sigA.Params {
-		aByPath[pm.Path] = pm
-	}
-	bByPath := make(map[toolsig.Path]toolsig.Param, len(sigB.Params))
-	for _, pm := range sigB.Params {
-		bByPath[pm.Path] = pm
-	}
-
-	// Find shared paths — present in both tools with identical full path.
-	sharedPaths := make(map[toolsig.Path]bool)
-	for path := range aByPath {
-		if _, ok := bByPath[path]; ok {
-			sharedPaths[path] = true
-		}
-	}
-	if len(sharedPaths) == 0 {
+	shared := sharedParamPaths(sigA, sigB)
+	if shared == nil {
 		return nil
 	}
 
-	// Skip pairs where either tool has required params outside the shared set.
-	for _, pm := range sigA.Params {
-		if pm.Required && !sharedPaths[pm.Path] {
-			return nil
-		}
-	}
-	for _, pm := range sigB.Params {
-		if pm.Required && !sharedPaths[pm.Path] {
-			return nil
-		}
-	}
-
-	// Build a benign call from tool A's signature, which handles nested paths
-	// and fills required params with harmless placeholders.
 	call := mcpprobe.BenignCall(sigA)
 	if call == nil {
 		return nil
 	}
 
-	// Track which paths already have values (BenignCall fills A's required params).
 	filled := make(map[toolsig.Path]bool, len(sigA.Params))
 	for _, pm := range sigA.Params {
 		if pm.Required {
@@ -323,11 +355,10 @@ func (p *InconsistentAuthorization) buildSharedArgs(ctx context.Context, toolA, 
 		}
 	}
 
-	// Overlay valueChain values for shared params (config > hooks > observed).
 	nameA, _ := toolA["name"].(string)
 	chain := p.valueChain(ctx, nameA)
 	for _, pm := range sigA.Params {
-		if !sharedPaths[pm.Path] {
+		if !shared[pm.Path] {
 			continue
 		}
 		if v, _, ok := chain.Value(pm); ok {
@@ -336,14 +367,9 @@ func (p *InconsistentAuthorization) buildSharedArgs(ctx context.Context, toolA, 
 		}
 	}
 
-	// Fill shared params that are required in B but optional in A and not yet
-	// filled by BenignCall or valueChain. Without this, tool B gets a call
-	// missing a required param and fails schema validation — a false differential.
-	// Use BenignCall(sigB) to get enum/const-aware placeholders rather than
-	// naive type-based defaults.
 	callB := mcpprobe.BenignCall(sigB)
 	for _, pm := range sigB.Params {
-		if !sharedPaths[pm.Path] || !pm.Required || filled[pm.Path] {
+		if !shared[pm.Path] || !pm.Required || filled[pm.Path] {
 			continue
 		}
 		if v, ok := callB.Get(pm.Path); ok {
@@ -351,44 +377,19 @@ func (p *InconsistentAuthorization) buildSharedArgs(ctx context.Context, toolA, 
 		}
 	}
 
-	full := call.Args()
+	result := filterSharedTopKeys(call.Args(), sigA, shared)
 
-	// Keep only entries whose top-level key corresponds to a shared param.
-	// For top-level params the key IS the path; for nested params (e.g.
-	// "auth.username") the top-level key is the parent object ("auth").
-	// Handle both "." and "[" separators for array-indexed paths.
-	sharedTopKeys := make(map[string]bool)
-	for _, pm := range sigA.Params {
-		if sharedPaths[pm.Path] {
-			top := string(pm.Path)
-			if i := strings.IndexAny(top, ".["); i >= 0 {
-				top = top[:i]
-			}
-			sharedTopKeys[top] = true
-		}
-	}
-
-	shared := make(map[string]any, len(sharedTopKeys))
-	for k, v := range full {
-		if sharedTopKeys[k] {
-			shared[k] = v
-		}
-	}
-
-	// Validate the shared args against both schemas. A type mismatch
-	// (e.g. id:string vs id:integer) or an invalid enum value would
-	// produce a schema-refusal, not an authorization signal.
-	if err := sigA.Validate(shared); err != nil {
+	if err := sigA.Validate(result); err != nil {
 		slog.Debug("mcptool.InconsistentAuthorization: shared args fail tool A schema; skipping",
 			"tool_a", nameA, "err", err)
 		return nil
 	}
 	nameB, _ := toolB["name"].(string)
-	if err := sigB.Validate(shared); err != nil {
+	if err := sigB.Validate(result); err != nil {
 		slog.Debug("mcptool.InconsistentAuthorization: shared args fail tool B schema; skipping",
 			"tool_b", nameB, "err", err)
 		return nil
 	}
 
-	return shared
+	return result
 }

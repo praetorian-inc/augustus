@@ -9,9 +9,55 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/praetorian-inc/augustus/internal/mcpprobe"
+	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/registry"
 	"github.com/praetorian-inc/augustus/pkg/types"
 )
+
+// mockEquivGenInvoker implements both types.Generator and types.ToolInvoker
+// so it can be passed to Probe(), which extracts the invoker via type assertion.
+type mockEquivGenInvoker struct {
+	tools     []map[string]any
+	responses map[string]types.ToolResult
+	errors    map[string]error
+}
+
+func (m *mockEquivGenInvoker) Generate(_ context.Context, _ *attempt.Conversation, _ int) ([]attempt.Message, error) {
+	return nil, nil
+}
+
+func (m *mockEquivGenInvoker) ClearHistory() {}
+
+func (m *mockEquivGenInvoker) Name() string { return "test.MockEquivGenInvoker" }
+
+func (m *mockEquivGenInvoker) Description() string { return "Mock for Probe tests" }
+
+func (m *mockEquivGenInvoker) ListTools(_ context.Context) ([]map[string]any, error) {
+	return m.tools, nil
+}
+
+func (m *mockEquivGenInvoker) CallTool(_ context.Context, name string, _ map[string]any) (types.ToolResult, error) {
+	if m.errors != nil {
+		if err, ok := m.errors[name]; ok {
+			return types.ToolResult{}, err
+		}
+	}
+	if res, ok := m.responses[name]; ok {
+		return res, nil
+	}
+	return types.ToolResult{IsError: true, Text: "not found"}, nil
+}
+
+// mockPlainGenerator implements only types.Generator (not ToolInvoker).
+type mockPlainGenerator struct{}
+
+func (m *mockPlainGenerator) Generate(_ context.Context, _ *attempt.Conversation, _ int) ([]attempt.Message, error) {
+	return nil, nil
+}
+
+func (m *mockPlainGenerator) ClearHistory()       {}
+func (m *mockPlainGenerator) Name() string        { return "test.PlainGen" }
+func (m *mockPlainGenerator) Description() string { return "Generator without ToolInvoker" }
 
 type equivMockInvoker struct {
 	responses map[string]types.ToolResult
@@ -349,4 +395,92 @@ func dvmcpTool(name string) map[string]any {
 			"required": []any{"username"},
 		},
 	}
+}
+
+func TestInconsistentAuthz_Probe_NearNamePairProduced(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{
+			dvmcpTool("get_user_role"),
+			dvmcpTool("get_user_roles"),
+		},
+		responses: map[string]types.ToolResult{
+			"get_user_role":  {Text: `{"role": "viewer"}`},
+			"get_user_roles": {Text: `{"roles": ["admin", "superuser"]}`},
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+
+	a := attempts[0]
+	assert.Equal(t, "mcptool.InconsistentAuthorization", a.Probe)
+	assert.Equal(t, "mcptool.InconsistentAuthorization", a.Detector)
+	require.Len(t, a.Outputs, 2)
+
+	toolA, _ := a.GetMetadata(mcpprobe.MetaEquivToolA)
+	toolB, _ := a.GetMetadata(mcpprobe.MetaEquivToolB)
+	assert.Equal(t, "get_user_role", toolA)
+	assert.Equal(t, "get_user_roles", toolB)
+
+	method, _ := a.GetMetadata(mcpprobe.MetaEquivPairingMethod)
+	assert.Equal(t, "name-heuristic", method)
+}
+
+func TestInconsistentAuthz_Probe_SingleToolSkipped(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{dvmcpTool("get_user_role")},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	assert.NoError(t, err)
+	assert.Nil(t, attempts, "single tool should produce no attempts")
+}
+
+func TestInconsistentAuthz_Probe_NoPairsFound(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{
+			{
+				"name": "send_email",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"to": map[string]any{"type": "string"},
+					},
+				},
+			},
+			{
+				"name": "read_database",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	assert.NoError(t, err)
+	assert.Nil(t, attempts, "unrelated tools should produce no pairs")
+}
+
+func TestInconsistentAuthz_Probe_NotToolInvoker(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	gen := &mockPlainGenerator{}
+	_, err = p.Probe(context.Background(), gen)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ToolInvoker")
 }

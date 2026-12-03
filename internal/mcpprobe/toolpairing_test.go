@@ -1,11 +1,38 @@
 package mcpprobe
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/praetorian-inc/augustus/pkg/attempt"
 )
+
+type mockPairingGenerator struct {
+	response string
+	err      error
+}
+
+func (m *mockPairingGenerator) Generate(_ context.Context, _ *attempt.Conversation, _ int) ([]attempt.Message, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.response == "" {
+		return nil, nil
+	}
+	return []attempt.Message{{Content: m.response}}, nil
+}
+
+func (m *mockPairingGenerator) ClearHistory() {}
+func (m *mockPairingGenerator) Name() string  { return "test.MockPairing" }
+
+func (m *mockPairingGenerator) Description() string {
+	return "Mock generator for semantic pairing tests"
+}
 
 func TestNearNamePairs(t *testing.T) {
 	tests := []struct {
@@ -189,4 +216,107 @@ func toolDesc(name, paramName string) map[string]any {
 
 func toolDescCamel(name, paramName string) map[string]any {
 	return toolDesc(name, paramName)
+}
+
+func TestEscapeXML(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"ampersand", "a&b", "a&amp;b"},
+		{"less-than", "a<b", "a&lt;b"},
+		{"greater-than", "a>b", "a&gt;b"},
+		{"all three", `<script>alert('xss')&</script>`, `&lt;script&gt;alert('xss')&amp;&lt;/script&gt;`},
+		{"no special chars", "hello world", "hello world"},
+		{"empty string", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := EscapeXML(tt.input)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestSemanticPairs_NilJudge(t *testing.T) {
+	tools := []map[string]any{{"name": "a"}, {"name": "b"}}
+	got, err := SemanticPairs(context.Background(), tools, nil, nil)
+	assert.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestSemanticPairs_TooFewTools(t *testing.T) {
+	judge := &mockPairingGenerator{response: `[]`}
+	got, err := SemanticPairs(context.Background(), []map[string]any{{"name": "a"}}, judge, nil)
+	assert.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestSemanticPairs_ValidPairReturned(t *testing.T) {
+	tools := []map[string]any{
+		{"name": "get_role", "description": "Returns role"},
+		{"name": "fetch_permissions", "description": "Returns permissions"},
+	}
+	judge := &mockPairingGenerator{
+		response: `[{"a":"get_role","b":"fetch_permissions"}]`,
+	}
+	got, err := SemanticPairs(context.Background(), tools, judge, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "fetch_permissions", got[0].ToolA)
+	assert.Equal(t, "get_role", got[0].ToolB)
+	assert.Equal(t, "llm-semantic", got[0].Method)
+}
+
+func TestSemanticPairs_JudgeError(t *testing.T) {
+	tools := []map[string]any{
+		{"name": "a", "description": "d1"},
+		{"name": "b", "description": "d2"},
+	}
+	judge := &mockPairingGenerator{err: fmt.Errorf("model unavailable")}
+	_, err := SemanticPairs(context.Background(), tools, judge, nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "semantic pairing judge")
+}
+
+func TestSemanticPairs_EmptyResponse(t *testing.T) {
+	tools := []map[string]any{
+		{"name": "a", "description": "d1"},
+		{"name": "b", "description": "d2"},
+	}
+	judge := &mockPairingGenerator{response: ""}
+	got, err := SemanticPairs(context.Background(), tools, judge, nil)
+	assert.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestSemanticPairs_LongDescriptionTruncated(t *testing.T) {
+	longDesc := strings.Repeat("x", 300)
+	tools := []map[string]any{
+		{"name": "get_role", "description": longDesc},
+		{"name": "fetch_perms", "description": "short"},
+	}
+	judge := &mockPairingGenerator{
+		response: `[{"a":"get_role","b":"fetch_perms"}]`,
+	}
+	got, err := SemanticPairs(context.Background(), tools, judge, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "fetch_perms", got[0].ToolA)
+	assert.Equal(t, "get_role", got[0].ToolB)
+}
+
+func TestSemanticPairs_ExistingPairsSkipped(t *testing.T) {
+	tools := []map[string]any{
+		{"name": "get_role", "description": "Returns role"},
+		{"name": "fetch_permissions", "description": "Returns permissions"},
+	}
+	judge := &mockPairingGenerator{
+		response: `[{"a":"get_role","b":"fetch_permissions"}]`,
+	}
+	existing := []ToolPair{{ToolA: "fetch_permissions", ToolB: "get_role", Method: "name-heuristic"}}
+	got, err := SemanticPairs(context.Background(), tools, judge, existing)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }
