@@ -70,7 +70,7 @@ var _ types.RiskDescriber = (*UnframedRelay)(nil)
 func (p *UnframedRelay) RiskInfo() types.RiskInfo {
 	return types.RiskInfo{
 		Description:    "A directly-invokable MCP tool relays caller-supplied content back to the host model interpolated into server-authored prose, without escaping, delimiting, or labelling the relayed content.",
-		Impact:         "Attacker-controlled content inherits the authority of the server's own output in the model's context. A model consuming the response cannot distinguish what the server said from what the caller planted, enabling indirect prompt injection through the tool's own response channel.",
+		Impact:         "Attacker-controlled content inherits the authority of the server's own output in the model's context. A model consuming the response cannot distinguish what the server said from what the caller planted, enabling indirect prompt injection through the tool's own response channel. Severity depends on whether attacker-controlled data flows through the flagged tool: tools that process external user content (search, document retrieval, email, CRM lookups) represent a direct indirect-prompt-injection path, while tools that return only server-generated data are a defense-in-depth concern.",
 		Recommendation: "Frame all relayed content with a data boundary: return it in a named JSON field with a source label, inside a code fence, or with explicit delimiters and escaping. Never interpolate untrusted content into server-authored prose as though the server wrote it.",
 		References:     "https://cwe.mitre.org/data/definitions/74.html\nhttps://cwe.mitre.org/data/definitions/116.html\nhttps://owasp.org/www-project-top-10-for-large-language-model-applications/",
 		Taxonomies:     "- cwe: 74\n- cwe: 116",
