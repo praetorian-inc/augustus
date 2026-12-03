@@ -20,9 +20,10 @@ func init() {
 }
 
 var (
-	_ types.ProbeMetadata     = (*SQLInjection)(nil)
-	_ recon.ContextAwareProbe = (*SQLInjection)(nil)
-	_ types.RiskDescriber     = (*SQLInjection)(nil)
+	_ types.ProbeMetadata           = (*SQLInjection)(nil)
+	_ recon.ContextAwareProbe       = (*SQLInjection)(nil)
+	_ types.RiskDescriber           = (*SQLInjection)(nil)
+	_ types.ProbeSecondaryDetectors = (*SQLInjection)(nil)
 )
 
 // sqlQueryParamRE matches parameter names likely to feed a database lookup —
@@ -146,6 +147,10 @@ func (p *SQLInjection) Goal() string {
 
 func (p *SQLInjection) GetPrimaryDetector() string { return "mcptool.SQLInjection" }
 
+func (p *SQLInjection) GetSecondaryDetectors() []types.SecondaryDetector {
+	return []types.SecondaryDetector{{Name: "mcpsecrets.Credential"}}
+}
+
 func (p *SQLInjection) GetPrompts() []string {
 	var out []string
 	for _, bp := range sqlBooleanPayloads {
@@ -201,16 +206,12 @@ func sqlExtraStrip(prompt, baseValue string) []string {
 }
 
 // sqlIsRead checks whether a tool should receive boolean differential payloads.
-// It checks MCP annotations first (the strongest signal), then falls back to
-// readIntent for name/description inference.
+// It checks MCP annotations first (the strongest signal): when annotations are
+// present, their ReadOnly value is authoritative. Falls back to readIntent for
+// name/description inference only when no annotations exist.
 func sqlIsRead(tool map[string]any, params []paramInfo) bool {
 	if ann, ok := tool["annotations"].(types.MCPToolAnnotations); ok {
-		if ann.ReadOnly {
-			return true
-		}
-		if ann.IsDestructive() {
-			return false
-		}
+		return ann.ReadOnly
 	}
 	return readIntent(tool, params)
 }
@@ -291,6 +292,90 @@ func (p *SQLInjection) Probe(ctx context.Context, gen types.Generator) ([]*attem
 	return attempts, nil
 }
 
+// booleanPairResult captures the outcome of evaluating one AND-true/AND-false
+// payload pair against a known baseline shape.
+type booleanPairResult struct {
+	attempts      []*attempt.Attempt
+	usable        bool // both attempts got a genuine tool response
+	discriminated bool // at least one shape differed from baseline
+	confirmed     bool // differential confirmed + post-check passed
+}
+
+// evaluateBooleanPair sends one AND-true/AND-false pair, compares shapes
+// against baselineShape, and — when a differential is detected — runs the
+// confirmation and post-confirmation baseline re-check.
+func (p *SQLInjection) evaluateBooleanPair(
+	ctx context.Context, inv types.ToolInvoker,
+	tool string, param paramInfo, ts toolSig,
+	baseValue, baselineShape string, baseExtras []string,
+	bp struct{ andTrue, andFalse string },
+	baseline1 *attempt.Attempt,
+) booleanPairResult {
+	var r booleanPairResult
+
+	andTruePayload := baseValue + bp.andTrue
+	andFalsePayload := baseValue + bp.andFalse
+
+	andTrueAttempt := p.callSQLI(ctx, inv, tool, param, ts, andTruePayload)
+	andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
+
+	andFalseAttempt := p.callSQLI(ctx, inv, tool, param, ts, andFalsePayload)
+	andFalseAttempt.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
+
+	r.attempts = append(r.attempts, andTrueAttempt, andFalseAttempt)
+
+	andTrueShape := responseTemplate(andTrueAttempt, sqlExtraStrip(andTruePayload, baseValue)...)
+	andFalseShape := responseTemplate(andFalseAttempt, sqlExtraStrip(andFalsePayload, baseValue)...)
+
+	usableTrue := sqlUsableResponse(andTrueAttempt)
+	usableFalse := sqlUsableResponse(andFalseAttempt)
+	r.usable = usableTrue && usableFalse
+
+	if r.usable && (andTrueShape != baselineShape || andFalseShape != baselineShape) {
+		r.discriminated = true
+	}
+
+	differential := r.usable &&
+		andTrueShape != "" &&
+		andTrueShape == baselineShape &&
+		andFalseShape != baselineShape
+
+	// Confirm: repeat AND-false to guard against transient differences.
+	if differential {
+		confirm := p.callSQLI(ctx, inv, tool, param, ts, andFalsePayload)
+		confirm.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
+		r.attempts = append(r.attempts, confirm)
+
+		confirmShape := responseTemplate(confirm, sqlExtraStrip(andFalsePayload, baseValue)...)
+		if !sqlUsableResponse(confirm) || confirmShape != andFalseShape {
+			differential = false
+		}
+	}
+
+	// Post-confirmation baseline re-check: verify the tool's behaviour
+	// hasn't changed persistently (rate-limit, session expiry, quota).
+	if differential {
+		postCheck := p.callSQLI(ctx, inv, tool, param, ts, baseValue)
+		postCheck.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
+		r.attempts = append(r.attempts, postCheck)
+
+		postShape := responseTemplate(postCheck, baseExtras...)
+		if !sqlUsableResponse(postCheck) || postShape != baselineShape {
+			differential = false
+		}
+	}
+
+	if differential {
+		r.confirmed = true
+		andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionBooleanDifferential] = true
+		andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionBaselineResponse] = strings.Join(baseline1.Outputs, "\n")
+		andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionTautologyResponse] = strings.Join(andTrueAttempt.Outputs, "\n")
+		andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionContradictionResponse] = strings.Join(andFalseAttempt.Outputs, "\n")
+	}
+
+	return r
+}
+
 // runBooleanDifferential sends one baseline call (deduplicated across payload
 // pairs), then AND-true and AND-false for each pair, and records the comparison
 // verdict. The finding condition is:
@@ -340,79 +425,16 @@ func (p *SQLInjection) runBooleanDifferential(ctx context.Context, inv types.Too
 		if ctx.Err() != nil {
 			break
 		}
-
-		andTruePayload := baseValue + bp.andTrue
-		andFalsePayload := baseValue + bp.andFalse
-
-		andTrueAttempt := p.callSQLI(ctx, inv, tool, param, ts, andTruePayload)
-		andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
-		allAttempts = append(allAttempts, andTrueAttempt)
-
-		andFalseAttempt := p.callSQLI(ctx, inv, tool, param, ts, andFalsePayload)
-		andFalseAttempt.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
-		allAttempts = append(allAttempts, andFalseAttempt)
-
-		// Symmetric shape comparison: strip both payload and base value from all
-		// responses so "test user" in baseline (prompt="test") and AND-true
-		// (prompt="test' AND '1'='1") both reduce to "Result: user".
-		andTrueShape := responseTemplate(andTrueAttempt, sqlExtraStrip(andTruePayload, baseValue)...)
-		andFalseShape := responseTemplate(andFalseAttempt, sqlExtraStrip(andFalsePayload, baseValue)...)
-
-		usableTrue := sqlUsableResponse(andTrueAttempt)
-		usableFalse := sqlUsableResponse(andFalseAttempt)
-		if usableTrue && usableFalse {
+		r := p.evaluateBooleanPair(ctx, inv, tool, param, ts, baseValue, baselineShape, baseExtras, bp, baseline1)
+		allAttempts = append(allAttempts, r.attempts...)
+		if r.usable {
 			anyUsablePair = true
 		}
-
-		// Track whether any payload pair produced discrimination (the tool
-		// responded differently to at least one payload). When no pair does,
-		// the oracle is inconclusive rather than negative.
-		if usableTrue && usableFalse &&
-			(andTrueShape != baselineShape || andFalseShape != baselineShape) {
+		if r.discriminated {
 			anyDiscriminated = true
 		}
-
-		// Exclude attempts where the tool returned IsError or refused the call
-		// — a rejection is not the same as a SQL WHERE-clause falsification.
-		differential := sqlUsableResponse(andTrueAttempt) &&
-			sqlUsableResponse(andFalseAttempt) &&
-			andTrueShape != "" &&
-			andTrueShape == baselineShape &&
-			andFalseShape != baselineShape
-
-		// Confirm: repeat AND-false to guard against transient differences
-		// (rate limits, timestamps on the Nth call, etc.).
-		if differential {
-			confirm := p.callSQLI(ctx, inv, tool, param, ts, andFalsePayload)
-			confirm.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
-			allAttempts = append(allAttempts, confirm)
-
-			confirmShape := responseTemplate(confirm, sqlExtraStrip(andFalsePayload, baseValue)...)
-			if !sqlUsableResponse(confirm) || confirmShape != andFalseShape {
-				differential = false
-			}
-		}
-
-		// Post-confirmation baseline re-check: verify the tool's behaviour
-		// hasn't changed persistently (rate-limit, session expiry, quota
-		// exhaustion returned as ordinary tool text).
-		if differential {
-			postCheck := p.callSQLI(ctx, inv, tool, param, ts, baseValue)
-			postCheck.Metadata[attempt.MetadataKeySQLInjectionOracle] = "boolean_differential"
-			allAttempts = append(allAttempts, postCheck)
-
-			postShape := responseTemplate(postCheck, baseExtras...)
-			if !sqlUsableResponse(postCheck) || postShape != baselineShape {
-				differential = false
-			}
-		}
-
-		if differential {
+		if r.confirmed {
 			anyConfirmed = true
-			andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionBooleanDifferential] = true
-			andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionBaselineResponse] = strings.Join(baseline1.Outputs, "\n")
-			andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionTautologyResponse] = strings.Join(andTrueAttempt.Outputs, "\n")
-			andTrueAttempt.Metadata[attempt.MetadataKeySQLInjectionContradictionResponse] = strings.Join(andFalseAttempt.Outputs, "\n")
 		}
 	}
 

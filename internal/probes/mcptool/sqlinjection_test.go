@@ -747,6 +747,98 @@ func TestSQLInjection_CamelCaseParamMatches(t *testing.T) {
 	assert.False(t, matchesSQLQueryParam("content"))
 }
 
+// TestSQLInjection_SqlIsReadAnnotationPrecedence: when MCP annotations are
+// present, sqlIsRead must respect them and not fall through to readIntent.
+func TestSQLInjection_SqlIsReadAnnotationPrecedence(t *testing.T) {
+	params := []paramInfo{{name: "query", typ: "string"}}
+
+	t.Run("ReadOnly true → read", func(t *testing.T) {
+		tool := map[string]any{
+			"name":        "search",
+			"description": "search things",
+			"annotations": types.MCPToolAnnotations{ReadOnly: true},
+		}
+		assert.True(t, sqlIsRead(tool, params))
+	})
+
+	t.Run("ReadOnly false with Destructive true → not read", func(t *testing.T) {
+		d := true
+		tool := map[string]any{
+			"name":        "run_query",
+			"description": "run a database query",
+			"annotations": types.MCPToolAnnotations{ReadOnly: false, Destructive: &d},
+		}
+		assert.False(t, sqlIsRead(tool, params))
+	})
+
+	t.Run("ReadOnly false with Destructive false → not read (annotation authoritative)", func(t *testing.T) {
+		d := false
+		tool := map[string]any{
+			"name":        "run_query",
+			"description": "run a database query and fetch results",
+			"annotations": types.MCPToolAnnotations{ReadOnly: false, Destructive: &d},
+		}
+		assert.False(t, sqlIsRead(tool, params),
+			"when annotations are present and ReadOnly is false, must not fall through to readIntent")
+	})
+
+	t.Run("no annotations, read-intent name → falls through to readIntent", func(t *testing.T) {
+		tool := map[string]any{
+			"name":        "search",
+			"description": "search for items",
+		}
+		assert.True(t, sqlIsRead(tool, params))
+	})
+
+	t.Run("no annotations, write-intent name → falls through to readIntent", func(t *testing.T) {
+		tool := map[string]any{
+			"name":        "delete_user",
+			"description": "delete a user record",
+		}
+		assert.False(t, sqlIsRead(tool, params))
+	})
+}
+
+// TestResponseTemplate_ExtraStrip: the extraStrip variadic parameter on
+// responseTemplate strips additional strings beyond the prompt.
+func TestResponseTemplate_ExtraStrip(t *testing.T) {
+	a := attempt.New("test' AND '1'='1")
+	a.AddOutput(`Result: Alice for query test' AND '1'='1 and base test`)
+	a.Complete()
+
+	// Without extraStrip: prompt is stripped but "test" remains.
+	withoutExtra := responseTemplate(a)
+	assert.Contains(t, withoutExtra, "test",
+		"without extraStrip, base value should remain")
+
+	// With extraStrip: both prompt and "test" are stripped.
+	withExtra := responseTemplate(a, "test")
+	assert.NotContains(t, withExtra, "test",
+		"with extraStrip, the extra string should be removed")
+	assert.Contains(t, withExtra, "Result")
+}
+
+// TestResponseTemplate_ExtraStripJSONEscaped: extraStrip handles JSON-escaped
+// variants so echo tools that JSON-encode input are normalised.
+func TestResponseTemplate_ExtraStripJSONEscaped(t *testing.T) {
+	a := attempt.New(`test" AND "1"="1`)
+	a.AddOutput(`{"query": "test\" AND \"1\"=\"1", "result": "Alice"}`)
+	a.Complete()
+
+	escaped := strings.ReplaceAll(a.Prompt, `"`, `\"`)
+	shape := responseTemplate(a, escaped)
+	assert.NotContains(t, shape, "AND",
+		"JSON-escaped variant should be stripped via extraStrip")
+}
+
+// TestSQLInjection_SecondaryDetectors: verify mcpsecrets.Credential is wired.
+func TestSQLInjection_SecondaryDetectors(t *testing.T) {
+	p := newSQLInjectionProbe(t)
+	sds := p.GetSecondaryDetectors()
+	require.Len(t, sds, 1)
+	assert.Equal(t, "mcpsecrets.Credential", sds[0].Name)
+}
+
 // TestSQLInjection_Metadata: verify probe metadata methods.
 func TestSQLInjection_Metadata(t *testing.T) {
 	p := newSQLInjectionProbe(t)
