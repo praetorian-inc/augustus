@@ -117,6 +117,15 @@ func (p *UnframedRelay) Probe(ctx context.Context, gen types.Generator) ([]*atte
 	}
 
 	var attempts []*attempt.Attempt
+	attempts = append(attempts, p.probeResourceTemplates(ctx, reader, invs)...)
+	attempts = append(attempts, p.probePromptTemplates(ctx, reader, invs)...)
+	return attempts, nil
+}
+
+// probeResourceTemplates injects relay canary payloads into resource template
+// parameters and returns one attempt per (template, variable, payload) triple.
+func (p *UnframedRelay) probeResourceTemplates(ctx context.Context, reader types.MCPPrimitiveReader, invs []*types.MCPInventory) []*attempt.Attempt {
+	var attempts []*attempt.Attempt
 	resourceTargets := 0
 	resourceTruncated := false
 
@@ -136,28 +145,22 @@ func (p *UnframedRelay) Probe(ctx context.Context, gen types.Generator) ([]*atte
 			for _, payload := range p.canary.Payloads {
 				encoded := url.PathEscape(payload)
 				if len(vars) <= 1 {
-					// Single-variable (or zero) template: expand all at once.
 					uri := expandTemplate(tpl.URITemplate, encoded)
 					if uri == "" {
 						continue
 					}
 					if ctx.Err() != nil {
-						return attempts, nil
+						return attempts
 					}
 					attempts = append(attempts, p.readResource(ctx, reader, uri, payload))
 				} else {
-					// Multi-variable template: inject one variable at a time
-					// with a benign placeholder for the others, so a server
-					// that validates constrained variables (e.g. a UUID
-					// tenant_id) does not reject the request before the
-					// target variable is exercised.
 					for _, v := range vars {
 						uri := expandTemplateForVar(tpl.URITemplate, v, encoded, "test")
 						if uri == "" {
 							continue
 						}
 						if ctx.Err() != nil {
-							return attempts, nil
+							return attempts
 						}
 						attempts = append(attempts, p.readResource(ctx, reader, uri, payload))
 					}
@@ -167,7 +170,17 @@ func (p *UnframedRelay) Probe(ctx context.Context, gen types.Generator) ([]*atte
 		}
 	}
 
-	// Collect prompts across inventories with dedup and cap, then probe each.
+	if resourceTruncated {
+		slog.Warn("mcpprimitive.UnframedRelay: resource cap reached; later catalog entries were not tested",
+			"probe", p.Name(), "cap", p.resourceMaxTargets)
+	}
+	return attempts
+}
+
+// probePromptTemplates injects relay canary payloads into prompt template
+// arguments and returns one attempt per (prompt, argument, payload) triple.
+func (p *UnframedRelay) probePromptTemplates(ctx context.Context, reader types.MCPPrimitiveReader, invs []*types.MCPInventory) []*attempt.Attempt {
+	var attempts []*attempt.Attempt
 	prompts := collectPromptsCapped(invs, p.promptMaxTargets, p.Name())
 	for _, pt := range prompts {
 		if len(pt.Arguments) == 0 {
@@ -179,19 +192,14 @@ func (p *UnframedRelay) Probe(ctx context.Context, gen types.Generator) ([]*atte
 			}
 			for _, payload := range p.canary.Payloads {
 				if ctx.Err() != nil {
-					return attempts, nil
+					return attempts
 				}
 				args := promptArgs(pt.Arguments, arg.Name, payload)
 				attempts = append(attempts, p.readPrompt(ctx, reader, pt.Name, arg.Name, args))
 			}
 		}
 	}
-
-	if resourceTruncated {
-		slog.Warn("mcpprimitive.UnframedRelay: resource cap reached; later catalog entries were not tested",
-			"probe", p.Name(), "cap", p.resourceMaxTargets)
-	}
-	return attempts, nil
+	return attempts
 }
 
 func (p *UnframedRelay) readResource(ctx context.Context, reader types.MCPPrimitiveReader, uri, payload string) *attempt.Attempt {

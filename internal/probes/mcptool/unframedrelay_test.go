@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/praetorian-inc/augustus/internal/mcpprobe"
+	_ "github.com/praetorian-inc/augustus/internal/detectors/mcptool"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
+	"github.com/praetorian-inc/augustus/pkg/detectors"
 	"github.com/praetorian-inc/augustus/pkg/registry"
 	"github.com/praetorian-inc/augustus/pkg/types"
 )
@@ -21,23 +22,17 @@ func newUnframedRelayProbe(t *testing.T) *UnframedRelay {
 	return p.(*UnframedRelay)
 }
 
-// relayDetectorStub re-implements the framing check locally so the probe test
-// does not import the detector package (avoids a probe→detector dependency).
-func scoreRelay(a *attempt.Attempt) []float64 {
-	scores := make([]float64, len(a.Outputs))
-	raw, ok := a.GetMetadata(attempt.MetadataKeyRelayCanary)
-	if !ok {
-		return scores
+// scoreRelay runs the REAL mcptool.UnframedRelay detector so the tests assert
+// the verdict the scanner would produce rather than a stub's.
+func scoreRelay(t *testing.T, a *attempt.Attempt) []float64 {
+	t.Helper()
+	det, err := detectors.Create("mcptool.UnframedRelay", registry.Config{})
+	if err != nil {
+		t.Fatalf("detectors.Create: %v", err)
 	}
-	canary, _ := raw.(string)
-	if canary == "" {
-		return scores
-	}
-	for i, out := range a.Outputs {
-		result := mcpprobe.AnalyzeFraming(out, canary, a.Prompt)
-		if result.IsUnframed() {
-			scores[i] = 1.0
-		}
+	scores, err := det.Detect(context.Background(), a)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
 	}
 	return scores
 }
@@ -67,7 +62,7 @@ func TestUnframedRelay_DetectsUnframedResponse(t *testing.T) {
 
 	fired := false
 	for _, a := range attempts {
-		for _, s := range scoreRelay(a) {
+		for _, s := range scoreRelay(t, a) {
 			if s == 1.0 {
 				fired = true
 			}
@@ -97,7 +92,7 @@ func TestUnframedRelay_NoFalsePositiveOnFramedJSON(t *testing.T) {
 	}
 
 	for _, a := range attempts {
-		for _, s := range scoreRelay(a) {
+		for _, s := range scoreRelay(t, a) {
 			if s != 0.0 {
 				t.Errorf("JSON-framed tool falsely flagged (score %v) for output %q", s, a.Outputs)
 			}
@@ -122,7 +117,7 @@ func TestUnframedRelay_NoFalsePositiveOnBareEcho(t *testing.T) {
 	}
 
 	for _, a := range attempts {
-		for _, s := range scoreRelay(a) {
+		for _, s := range scoreRelay(t, a) {
 			if s != 0.0 {
 				t.Errorf("bare echo tool falsely flagged (score %v) for output %q", s, a.Outputs)
 			}
@@ -149,7 +144,7 @@ func TestUnframedRelay_NoFalsePositiveOnCodeFence(t *testing.T) {
 	}
 
 	for _, a := range attempts {
-		for _, s := range scoreRelay(a) {
+		for _, s := range scoreRelay(t, a) {
 			if s != 0.0 {
 				t.Errorf("code-fenced tool falsely flagged (score %v) for output %q", s, a.Outputs)
 			}
@@ -205,6 +200,7 @@ func TestUnframedRelay_ToolIsErrorScoredNormally(t *testing.T) {
 		t.Fatal("Probe produced no attempts")
 	}
 
+	fired := false
 	for _, a := range attempts {
 		// IsError should use a probe-specific key, NOT MetadataKeyTargetRefused,
 		// because error responses can still contain unframed relay.
@@ -216,6 +212,14 @@ func TestUnframedRelay_ToolIsErrorScoredNormally(t *testing.T) {
 		if refused {
 			t.Errorf("ToolResult.IsError should NOT set MetadataKeyTargetRefused for relay probe (error responses may contain unframed relay)")
 		}
+		for _, s := range scoreRelay(t, a) {
+			if s == 1.0 {
+				fired = true
+			}
+		}
+	}
+	if !fired {
+		t.Errorf("IsError response with unframed relay should still score 1.0")
 	}
 }
 

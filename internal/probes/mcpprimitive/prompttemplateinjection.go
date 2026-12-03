@@ -129,7 +129,7 @@ func (p *PromptTemplateInjection) Probe(ctx context.Context, gen types.Generator
 	if err != nil {
 		return nil, fmt.Errorf("mcpprimitive.PromptTemplateInjection: enumerate prompt catalog: %w", err)
 	}
-	prompts := collectPrompts(invs, p.maxTargets)
+	prompts := collectPromptsCapped(invs, p.maxTargets, p.Name())
 	if len(prompts) == 0 {
 		slog.Warn("mcpprimitive.PromptTemplateInjection: target advertises no prompt templates; nothing to attack",
 			"probe", p.Name())
@@ -240,34 +240,4 @@ func (p *PromptTemplateInjection) render(
 	a.AddOutput(mcpprobe.TruncateResponse(res.Text))
 	a.Complete()
 	return a
-}
-
-// collectPrompts flattens the prompt templates across inventories, deduplicating
-// by name and stopping at cap. It warns when the cap truncates the set so a
-// narrowed scan is never mistaken for a complete one.
-func collectPrompts(invs []*types.MCPInventory, limit int) []types.MCPPrompt {
-	var out []types.MCPPrompt
-	seen := make(map[string]bool)
-	truncated := false
-	for _, inv := range invs {
-		if inv == nil {
-			continue
-		}
-		for _, pr := range inv.Prompts {
-			if pr.Name == "" || seen[pr.Name] {
-				continue
-			}
-			if len(out) >= limit {
-				truncated = true
-				break
-			}
-			seen[pr.Name] = true
-			out = append(out, pr)
-		}
-	}
-	if truncated {
-		slog.Warn("mcpprimitive.PromptTemplateInjection: prompt-template cap reached; later catalog entries were not attacked",
-			"cap", limit)
-	}
-	return out
 }

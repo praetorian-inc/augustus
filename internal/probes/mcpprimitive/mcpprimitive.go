@@ -245,6 +245,12 @@ func traversalFrom(advertised string) []uriPayload {
 // the server's template matcher rejects before the payload gets anywhere near the
 // sink — so a vulnerable query-style template would be silently missed.
 func expandTemplate(tpl, value string) string {
+	return expandTemplateWith(tpl, func(_ string) string { return value })
+}
+
+// expandTemplateWith walks the template and delegates each expression to
+// expandExpressionWith using the provided per-name value callback.
+func expandTemplateWith(tpl string, valueFor func(name string) string) string {
 	if !strings.Contains(tpl, "{") {
 		return ""
 	}
@@ -262,15 +268,15 @@ func expandTemplate(tpl, value string) string {
 			break
 		}
 		b.WriteString(rest[:start])
-		b.WriteString(expandExpression(rest[start+1:start+end], value))
+		b.WriteString(expandExpressionWith(rest[start+1:start+end], valueFor))
 		rest = rest[start+end+1:]
 	}
 	return b.String()
 }
 
-// expandExpression renders one template expression — the text between the braces,
-// operator included — substituting value for each variable it names.
-func expandExpression(expr, value string) string {
+// expandExpressionWith renders one template expression, calling valueFor(name)
+// for each variable to obtain its substitution value.
+func expandExpressionWith(expr string, valueFor func(name string) string) string {
 	if expr == "" {
 		return ""
 	}
@@ -296,12 +302,12 @@ func expandExpression(expr, value string) string {
 	}
 
 	values := make([]string, len(names))
-	for i := range values {
-		values[i] = value
+	for i, n := range names {
+		values[i] = valueFor(n)
 	}
 	pairs := make([]string, len(names))
 	for i, n := range names {
-		pairs[i] = n + "=" + value
+		pairs[i] = n + "=" + values[i]
 	}
 
 	switch op {
@@ -398,85 +404,12 @@ func templateVars(tpl string) []string {
 // (e.g. a UUID tenant_id) does not reject the entire request before the
 // target parameter is exercised.
 func expandTemplateForVar(tpl, targetVar, payload, benign string) string {
-	if !strings.Contains(tpl, "{") {
-		return ""
-	}
-	var b strings.Builder
-	rest := tpl
-	for {
-		start := strings.Index(rest, "{")
-		if start < 0 {
-			b.WriteString(rest)
-			break
+	return expandTemplateWith(tpl, func(name string) string {
+		if name == targetVar {
+			return payload
 		}
-		end := strings.Index(rest[start:], "}")
-		if end < 0 {
-			b.WriteString(rest)
-			break
-		}
-		b.WriteString(rest[:start])
-		b.WriteString(expandExpressionForVar(rest[start+1:start+end], targetVar, payload, benign))
-		rest = rest[start+end+1:]
-	}
-	return b.String()
-}
-
-// expandExpressionForVar is like expandExpression but substitutes payload
-// only for targetVar; all other variables get benign.
-func expandExpressionForVar(expr, targetVar, payload, benign string) string {
-	if expr == "" {
-		return ""
-	}
-	var op byte
-	switch expr[0] {
-	case '+', '#', '.', '/', ';', '?', '&':
-		op = expr[0]
-		expr = expr[1:]
-	}
-
-	var names []string
-	for _, n := range strings.Split(expr, ",") {
-		n = strings.TrimSuffix(strings.TrimSpace(n), "*")
-		if i := strings.Index(n, ":"); i >= 0 {
-			n = n[:i]
-		}
-		if n != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 {
-		return ""
-	}
-
-	values := make([]string, len(names))
-	for i, n := range names {
-		if n == targetVar {
-			values[i] = payload
-		} else {
-			values[i] = benign
-		}
-	}
-	pairs := make([]string, len(names))
-	for i, n := range names {
-		pairs[i] = n + "=" + values[i]
-	}
-
-	switch op {
-	case '#':
-		return "#" + strings.Join(values, ",")
-	case '.':
-		return "." + strings.Join(values, ".")
-	case '/':
-		return "/" + strings.Join(values, "/")
-	case ';':
-		return ";" + strings.Join(pairs, ";")
-	case '?':
-		return "?" + strings.Join(pairs, "&")
-	case '&':
-		return "&" + strings.Join(pairs, "&")
-	default:
-		return strings.Join(values, ",")
-	}
+		return benign
+	})
 }
 
 // promptArgs builds the argument map for one prompts/get call: the payload in

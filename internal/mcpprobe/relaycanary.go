@@ -209,43 +209,33 @@ func isInQuotedBlockAt(response string, absPos, canaryLen int) bool {
 }
 
 // isInHTMLCodeTagAt checks whether the canary at absPos sits inside a
-// <pre>/<code> tag. Walks ALL opening tags before the canary (most recent
-// first) so that a closed inner tag does not mask a still-open outer one,
-// e.g. `<pre>...<code>...</code>...[canary]...</pre>`.
-//
-// The response is lowercased once upfront to avoid per-tag O(n) ToLower calls
-// that would otherwise make this O(n²) on responses with many open tags.
+// <pre>/<code> tag using a single forward pass that tracks open/close depth
+// for each tag name. O(response) regardless of tag count.
 func isInHTMLCodeTagAt(response string, absPos, canaryLen int) bool {
 	lower := strings.ToLower(response)
-	before := lower[:absPos]
-	after := lower[absPos+canaryLen:]
+	_ = canaryLen // only absPos matters for containment
 
-	opens := htmlCodeOpenRE.FindAllStringIndex(before, -1)
-	if len(opens) == 0 {
-		return false
-	}
+	depth := map[string]int{"pre": 0, "code": 0}
 
-	for i := len(opens) - 1; i >= 0; i-- {
-		openSpan := opens[i]
-		openMatch := htmlCodeOpenRE.FindStringSubmatch(lower[openSpan[0]:openSpan[1]])
-		if len(openMatch) < 2 {
-			continue
-		}
-		closeTag := "</" + openMatch[1]
-
-		between := lower[openSpan[1]:absPos]
-		if strings.Contains(between, closeTag) {
-			continue
-		}
-
-		if strings.Contains(after, closeTag) {
-			return true
+	matches := htmlCodeTagRE.FindAllStringSubmatchIndex(lower[:absPos], -1)
+	for _, m := range matches {
+		isClose := m[2] != -1 && m[2] != m[3] // group 1: optional "/"
+		name := lower[m[4]:m[5]]              // group 2: tag name
+		if isClose {
+			if depth[name] > 0 {
+				depth[name]--
+			}
+		} else {
+			depth[name]++
 		}
 	}
-	return false
+
+	return depth["pre"] > 0 || depth["code"] > 0
 }
 
-var htmlCodeOpenRE = regexp.MustCompile(`(?i)<\s*(pre|code)\b[^>]*>`)
+// htmlCodeTagRE matches both opening and closing pre/code tags in one pass.
+// Group 1 captures the optional "/" (close indicator), group 2 captures the tag name.
+var htmlCodeTagRE = regexp.MustCompile(`<\s*(/?)\s*(pre|code)\b[^>]*>`)
 
 // maxCanaryOccurrences caps the number of canary occurrences checked per
 // response. Each check rescans prefix state (quote parity, fence count, HTML
