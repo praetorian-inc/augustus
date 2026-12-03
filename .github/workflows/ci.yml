@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   ci:
-    uses: praetorian-inc/public-workflows/.github/workflows/go-ci.yml@8914810d961b02daa4c5353037dcedf14a4cc249  # v2.21.1
+    uses: praetorian-inc/public-workflows/.github/workflows/go-ci.yml@762c3dc15cca787f4b08008448507264e4dfd823  # v2.21.29
     permissions:
       contents: read
     with:
