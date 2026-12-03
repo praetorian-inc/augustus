@@ -76,7 +76,9 @@ func NewInconsistentAuthorizationDetector(cfg registry.Config) (detectors.Detect
 		Timeout:  authzClassifierTimeout,
 	})
 	if err != nil {
-		return d, nil // classifier build failed → deterministic-only
+		slog.Warn("mcptool.InconsistentAuthorization: classifier build failed; falling back to deterministic-only",
+			"err", err)
+		return d, nil
 	}
 
 	d.classifier = c

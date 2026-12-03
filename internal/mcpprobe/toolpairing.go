@@ -106,6 +106,19 @@ func nameTokens(name string) []string {
 	return tokens
 }
 
+// operationVerbs is the set of tokens that denote an operation rather than a
+// target. When a single-token substitution swaps one verb for another the tools
+// front different operations and must not be paired.
+var operationVerbs = map[string]bool{
+	"get": true, "set": true, "put": true, "post": true, "patch": true,
+	"create": true, "read": true, "update": true, "delete": true,
+	"list": true, "fetch": true, "find": true, "search": true,
+	"add": true, "remove": true, "insert": true, "upsert": true,
+	"write": true, "send": true, "submit": true, "execute": true,
+	"run": true, "start": true, "stop": true, "cancel": true,
+	"enable": true, "disable": true, "activate": true, "deactivate": true,
+}
+
 // nearName returns true when two token sequences differ by at most one token:
 // one added, one removed, or one substituted. Exact matches are excluded (same tool).
 func nearName(a, b []string) bool {
@@ -128,10 +141,18 @@ func nearName(a, b []string) bool {
 		if diffs != 1 {
 			return false
 		}
-		// A substitution at index 0 swaps the verb (get→create, read→write),
-		// which changes the operation rather than the target. Only noun-position
-		// differences indicate equivalent tools.
-		return diffIdx != 0
+		// A verb substitution changes the operation (get→create, read→write),
+		// not the target — the tools are not equivalent. The guard checks both
+		// position 0 (verb-first: get_user vs create_user) and any position
+		// where BOTH old and new tokens are known verbs (noun-first:
+		// user_get vs user_create).
+		if diffIdx == 0 {
+			return false
+		}
+		if operationVerbs[a[diffIdx]] && operationVerbs[b[diffIdx]] {
+			return false
+		}
+		return true
 	}
 
 	if intAbs(len(a)-len(b)) == 1 {

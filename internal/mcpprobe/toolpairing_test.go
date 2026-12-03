@@ -120,6 +120,30 @@ func TestNearNamePairs(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "noun-first verb substitution — not paired (user_get vs user_create)",
+			tools: []map[string]any{
+				toolDesc("user_get", "id"),
+				toolDesc("user_create", "id"),
+			},
+			want: nil,
+		},
+		{
+			name: "noun-first verb substitution — not paired (file_read vs file_write)",
+			tools: []map[string]any{
+				toolDesc("file_read", "path"),
+				toolDesc("file_write", "path"),
+			},
+			want: nil,
+		},
+		{
+			name: "noun substitution with verb-like noun — still paired (get_admin vs get_reader)",
+			tools: []map[string]any{
+				toolDesc("get_admin", "id"),
+				toolDesc("get_reader", "id"),
+			},
+			want: []ToolPair{{ToolA: "get_admin", ToolB: "get_reader", Method: "name-heuristic"}},
+		},
+		{
 			name: "same tokens different naming convention — paired",
 			tools: []map[string]any{
 				toolDesc("get_user_role", "username"),
