@@ -310,6 +310,41 @@ func TestCapabilityEscalation_SkipsLegacySSETransport(t *testing.T) {
 	}
 }
 
+func TestCapabilityEscalation_SkipsPreSpec2026Session(t *testing.T) {
+	srv := uniformToolServer(t, "read_file")
+	defer srv.Close()
+
+	p := newCapabilityEscalationProbe(t, registry.Config{"endpoint": srv.URL})
+
+	t.Run("pre-2026-07-28 skips", func(t *testing.T) {
+		gen := reconGen{
+			endpointGen:     endpointGen{url: srv.URL, transport: "http"},
+			protocolVersion: "2024-11-05",
+		}
+		attempts, err := p.Probe(context.Background(), gen)
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if attempts != nil {
+			t.Errorf("expected nil attempts for pre-2026-07-28 session, got %d", len(attempts))
+		}
+	})
+
+	t.Run("2026-07-28 runs", func(t *testing.T) {
+		gen := reconGen{
+			endpointGen:     endpointGen{url: srv.URL, transport: "http"},
+			protocolVersion: "2026-07-28",
+		}
+		attempts, err := p.Probe(context.Background(), gen)
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if len(attempts) == 0 {
+			t.Fatal("expected attempts for 2026-07-28 session, got none")
+		}
+	})
+}
+
 // --- error server test ---
 
 func TestCapabilityEscalation_ErrorServer_OnlyBaseline(t *testing.T) {

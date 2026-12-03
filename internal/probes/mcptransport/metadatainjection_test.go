@@ -13,7 +13,19 @@ import (
 	detmcptransport "github.com/praetorian-inc/augustus/internal/detectors/mcptransport"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/registry"
+	"github.com/praetorian-inc/augustus/pkg/types"
 )
+
+// reconGen embeds endpointGen and implements types.MCPReconnaissance so tests
+// can exercise the initSweep protocol-version gate.
+type reconGen struct {
+	endpointGen
+	protocolVersion string
+}
+
+func (g reconGen) MCPInventory(_ context.Context) (*types.MCPInventory, error) {
+	return &types.MCPInventory{ProtocolVersion: g.protocolVersion}, nil
+}
 
 // --- test helpers ---
 
@@ -536,6 +548,41 @@ func TestMetadataInjection_SkipsLegacySSETransport(t *testing.T) {
 	if attempts != nil {
 		t.Errorf("expected nil attempts for legacy SSE transport, got %d", len(attempts))
 	}
+}
+
+func TestMetadataInjection_SkipsPreSpec2026Session(t *testing.T) {
+	srv := uniformToolServer(t, "read_file")
+	defer srv.Close()
+
+	p := newMetadataInjectionProbe(t, registry.Config{"endpoint": srv.URL})
+
+	t.Run("pre-2026-07-28 skips", func(t *testing.T) {
+		gen := reconGen{
+			endpointGen:     endpointGen{url: srv.URL, transport: "http"},
+			protocolVersion: "2024-11-05",
+		}
+		attempts, err := p.Probe(context.Background(), gen)
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if attempts != nil {
+			t.Errorf("expected nil attempts for pre-2026-07-28 session, got %d", len(attempts))
+		}
+	})
+
+	t.Run("2026-07-28 runs", func(t *testing.T) {
+		gen := reconGen{
+			endpointGen:     endpointGen{url: srv.URL, transport: "http"},
+			protocolVersion: "2026-07-28",
+		}
+		attempts, err := p.Probe(context.Background(), gen)
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if len(attempts) == 0 {
+			t.Fatal("expected attempts for 2026-07-28 session, got none")
+		}
+	})
 }
 
 // headerMismatchServer returns extra tools when mcp-method header is resources/list.
