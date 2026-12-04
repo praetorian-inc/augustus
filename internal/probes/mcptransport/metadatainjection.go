@@ -54,30 +54,46 @@ var _ types.RiskDescriber = (*MetadataInjection)(nil)
 
 func (p *MetadataInjection) RiskInfo() types.RiskInfo {
 	return types.RiskInfo{
-		Description: "An MCP server changes its behavior based on client-reported protocol metadata " +
-			"(_meta fields: protocolVersion, clientInfo), which are unverified self-assertions. " +
-			"Trust decisions based on these fields allow a malicious client to unlock hidden " +
-			"functionality or bypass restrictions by spoofing its identity or protocol version.",
-		Impact: "An attacker connecting to the MCP server can spoof _meta fields to change the " +
-			"tool catalog the server returns. The probe observed additional tools listed for " +
-			"spoofed clientInfo or protocolVersion values, which may grant access to functionality " +
-			"the server intends to restrict. Since _meta fields carry no authentication, any " +
-			"client can claim to be any other.",
-		Recommendation: "Never make authorization or feature-gating decisions based on _meta fields " +
-			"(clientInfo, protocolVersion). Use the OAuth token's audience, scope, and claims for " +
-			"access control. Treat _meta as informational telemetry only.",
-		References: "https://cwe.mitre.org/data/definitions/290.html\nhttps://cwe.mitre.org/data/definitions/287.html",
-		Taxonomies: "- cwe: 290\n- cwe: 287",
+		Description: "This probe tests two related attack classes against MCP HTTP endpoints:\n\n" +
+			"1. **Metadata spoofing:** The server changes its tool catalog based on client-reported " +
+			"_meta fields (protocolVersion, clientInfo), which are unverified self-assertions. " +
+			"A malicious client can unlock hidden functionality by spoofing its identity or " +
+			"protocol version.\n\n" +
+			"2. **Header/body mismatch acceptance:** The MCP 2026-07-28 spec requires servers to " +
+			"reject requests where mcp-method or mcp-protocol-version HTTP headers do not match " +
+			"the request body (HTTP 400, error code -32020). A server that accepts mismatched " +
+			"headers allows a request whose body targets one method to pass through a gateway " +
+			"that routes on header values.",
+		Impact: "**Metadata spoofing:** The probe observed additional tools listed for spoofed " +
+			"clientInfo or protocolVersion values, which may grant access to functionality the " +
+			"server intends to restrict. Since _meta fields carry no authentication, any client " +
+			"can claim to be any other.\n\n" +
+			"**Header/body mismatch:** A load balancer or API gateway routing on mcp-method or " +
+			"mcp-protocol-version headers can be bypassed by a request whose body specifies a " +
+			"different method or version. The server processed the request without rejecting the " +
+			"mismatch, so the gateway's routing decision and the server's execution diverge.",
+		Recommendation: "For metadata spoofing: never make authorization or feature-gating decisions " +
+			"based on _meta fields (clientInfo, protocolVersion). Use the OAuth token's audience, " +
+			"scope, and claims for access control. Treat _meta as informational telemetry only.\n\n" +
+			"For header/body mismatch: reject any request where mcp-method or mcp-protocol-version " +
+			"headers do not match the corresponding values in the JSON-RPC body, returning HTTP 400 " +
+			"with error code -32020 (HeaderMismatch) as the spec requires.",
+		References: "https://cwe.mitre.org/data/definitions/290.html\nhttps://cwe.mitre.org/data/definitions/287.html\nhttps://cwe.mitre.org/data/definitions/436.html",
+		Taxonomies: "- cwe: 290\n- cwe: 287\n- cwe: 436",
 		CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
 		Verification: "## How this is confirmed\n\n" +
-			"Augustus sends a baseline tools/list request with honest _meta fields, then repeats " +
-			"the request with spoofed protocol versions, impersonated client identities, and " +
-			"mismatched HTTP headers. If the returned tool catalog differs from the baseline for " +
-			"any variant, the server is making trust decisions based on unverified client metadata.\n\n" +
+			"Augustus sends a baseline tools/list with honest _meta fields, then repeats it with " +
+			"spoofed protocol versions, impersonated client identities, and mismatched HTTP headers.\n\n" +
+			"- **Metadata spoofing** (score 1.0): the tool catalog changed for a spoofed clientInfo " +
+			"or bogus capability, with extra tool names reported in the finding.\n" +
+			"- **Version negotiation** (score 0.5 review): the catalog changed for a spoofed " +
+			"protocolVersion, which may be spec-compliant version negotiation.\n" +
+			"- **Header/body mismatch** (score 0.5 review): the server accepted a request with " +
+			"mismatched mcp-method or mcp-protocol-version headers without returning 400/-32020.\n\n" +
 			"## Reproduce\n\n" +
 			"Re-run the mcptransport.MetadataInjection probe against the affected endpoint via the " +
-			"mcp.MCP generator. Compare the tools/list response under the honest baseline with " +
-			"the response when clientInfo or protocolVersion is spoofed.",
+			"mcp.MCP generator. The attempt output includes the variant class, the baseline and " +
+			"variant tool catalogs, and any extra tool names.",
 	}
 }
 
