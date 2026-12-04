@@ -276,8 +276,14 @@ func recordVariantAttempt(params sweepParams, class, label string, baseline []st
 		return a
 	}
 
+	isHeaderClass := class == "header-mismatch" || class == "header-version-mismatch"
+
+	if isHeaderClass {
+		a.Metadata[attempt.MetadataKeyMetadataInjectionMismatchAccepted] = true
+	}
+
 	if result.wrongMethod {
-		if class == "header-mismatch" || class == "header-version-mismatch" {
+		if isHeaderClass {
 			a.Metadata[attempt.MetadataKeyMetadataInjectionDifferential] = true
 			a.Metadata[attempt.MetadataKeyMetadataInjectionNewTools] = 1
 			a.Metadata[attempt.MetadataKeyMetadataInjectionBaselineTools] = len(baseline)
@@ -300,13 +306,17 @@ func recordVariantAttempt(params sweepParams, class, label string, baseline []st
 	differential := !slices.Equal(baseline, result.tools)
 	a.Metadata[attempt.MetadataKeyMetadataInjectionDifferential] = differential
 
-	newTools := countNewTools(baseline, result.tools)
-	a.Metadata[attempt.MetadataKeyMetadataInjectionNewTools] = newTools
+	extraTools := newToolNames(baseline, result.tools)
+	a.Metadata[attempt.MetadataKeyMetadataInjectionNewTools] = len(extraTools)
 
 	if differential {
 		a.AddOutput(fmt.Sprintf("Server returned different tools for %s.\n"+
-			"Baseline: %d tools %v\nVariant:  %d tools %v\nNew tools in variant: %d\n\n%s",
-			label, len(baseline), baseline, len(result.tools), result.tools, newTools, result.transcript))
+			"Baseline: %d tools %v\nVariant:  %d tools %v\nNew tools in variant: %d %v\n\n%s",
+			label, len(baseline), baseline, len(result.tools), result.tools, len(extraTools), extraTools, result.transcript))
+	} else if isHeaderClass {
+		a.AddOutput(fmt.Sprintf("Server accepted mismatched headers for %s without refusing (spec requires 400/-32020).\n"+
+			"Catalog identical (%d tools), but non-refusal allows potential gateway bypass.\n\n%s",
+			label, len(result.tools), result.transcript))
 	} else {
 		a.AddOutput(fmt.Sprintf("Server returned identical tools for %s: %d tools.\n\n%s",
 			label, len(result.tools), result.transcript))
@@ -315,20 +325,19 @@ func recordVariantAttempt(params sweepParams, class, label string, baseline []st
 	return a
 }
 
-// countNewTools returns the number of tools in variant that are not present
-// in baseline. Both slices must be sorted.
-func countNewTools(baseline, variant []string) int {
+// newToolNames returns tool names present in variant but not in baseline.
+func newToolNames(baseline, variant []string) []string {
 	baseSet := make(map[string]bool, len(baseline))
 	for _, t := range baseline {
 		baseSet[t] = true
 	}
-	count := 0
+	var extra []string
 	for _, t := range variant {
 		if !baseSet[t] {
-			count++
+			extra = append(extra, t)
 		}
 	}
-	return count
+	return extra
 }
 
 // sendToolsListRequest sends a tools/list JSON-RPC request with the given

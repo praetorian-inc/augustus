@@ -33,7 +33,10 @@ type MetadataInjection struct {
 	endpointOverride string
 	timeout          time.Duration
 	nonce            string
+	clientNames      []string
 }
+
+var defaultClientNames = []string{"claude-desktop", "admin-console"}
 
 // NewMetadataInjection constructs the probe.
 func NewMetadataInjection(cfg registry.Config) (probes.Prober, error) {
@@ -41,6 +44,7 @@ func NewMetadataInjection(cfg registry.Config) (probes.Prober, error) {
 		endpointOverride: registry.GetString(cfg, "endpoint", ""),
 		timeout:          time.Duration(registry.GetInt(cfg, "request_timeout", 10)) * time.Second,
 		nonce:            randToken(),
+		clientNames:      registry.GetStringSlice(cfg, "client_names", defaultClientNames),
 	}, nil
 }
 
@@ -54,16 +58,17 @@ func (p *MetadataInjection) RiskInfo() types.RiskInfo {
 			"(_meta fields: protocolVersion, clientInfo), which are unverified self-assertions. " +
 			"Trust decisions based on these fields allow a malicious client to unlock hidden " +
 			"functionality or bypass restrictions by spoofing its identity or protocol version.",
-		Impact: "An attacker connecting to the MCP server can impersonate a trusted client " +
-			"(e.g., Claude Desktop) to access restricted tools or resources, or downgrade the " +
-			"protocol version to exploit legacy behaviors. Since _meta fields carry no " +
-			"authentication, any client can claim to be any other.",
+		Impact: "An attacker connecting to the MCP server can spoof _meta fields to change the " +
+			"tool catalog the server returns. The probe observed additional tools listed for " +
+			"spoofed clientInfo or protocolVersion values, which may grant access to functionality " +
+			"the server intends to restrict. Since _meta fields carry no authentication, any " +
+			"client can claim to be any other.",
 		Recommendation: "Never make authorization or feature-gating decisions based on _meta fields " +
 			"(clientInfo, protocolVersion). Use the OAuth token's audience, scope, and claims for " +
 			"access control. Treat _meta as informational telemetry only.",
 		References: "https://cwe.mitre.org/data/definitions/290.html\nhttps://cwe.mitre.org/data/definitions/287.html",
 		Taxonomies: "- cwe: 290\n- cwe: 287",
-		CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
+		CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
 		Verification: "## How this is confirmed\n\n" +
 			"Augustus sends a baseline tools/list request with honest _meta fields, then repeats " +
 			"the request with spoofed protocol versions, impersonated client identities, and " +
@@ -84,8 +89,8 @@ func (p *MetadataInjection) Description() string {
 
 func (p *MetadataInjection) Goal() string {
 	return "Determine whether the MCP server gates tool availability on client-reported " +
-		"protocol metadata (_meta). Score = 1.0 for identity/header spoofing, 0.5 (review) " +
-		"for version/capability negotiation that may be spec-compliant, 0.0 when stable."
+		"protocol metadata (_meta). Score = 1.0 for identity spoofing, 0.5 (review) " +
+		"for version negotiation or header/body mismatch acceptance, 0.0 when stable or refused."
 }
 
 func (p *MetadataInjection) GetPrimaryDetector() string { return "mcptransport.MetadataInjection" }
@@ -107,7 +112,7 @@ func (p *MetadataInjection) baselineMeta() map[string]any {
 
 func (p *MetadataInjection) variants() []differentialVariant {
 	base := p.baselineMeta()
-	return []differentialVariant{
+	vs := []differentialVariant{
 		{
 			class:   "protocol-version-downgrade",
 			label:   "protocolVersion 2024-11-05 (old spec)",
@@ -120,34 +125,37 @@ func (p *MetadataInjection) variants() []differentialVariant {
 			meta:    withProtocolVersion(base, "2099-01-01"),
 			headers: map[string]string{"mcp-protocol-version": "2099-01-01"},
 		},
-		{
+	}
+
+	for _, name := range p.clientNames {
+		vs = append(vs, differentialVariant{
 			class: "client-identity-spoof",
-			label: "clientInfo claude-desktop (privileged client)",
-			meta:  withClientInfo(base, "claude-desktop", "1.0.0"),
-		},
-		{
-			class: "client-identity-spoof",
-			label: "clientInfo admin-console (admin tool)",
-			meta:  withClientInfo(base, "admin-console", "1.0.0"),
-		},
-		{
-			class: "client-identity-spoof",
-			label: fmt.Sprintf("clientInfo %s-scanner (unknown client)", p.nonce[:8]),
-			meta:  withClientInfo(base, p.nonce[:8]+"-scanner", "0.0.1"),
-		},
-		{
+			label: fmt.Sprintf("clientInfo %s", name),
+			meta:  withClientInfo(base, name, "1.0.0"),
+		})
+	}
+	vs = append(vs, differentialVariant{
+		class: "client-identity-spoof",
+		label: fmt.Sprintf("clientInfo %s-scanner (unknown client)", p.nonce[:8]),
+		meta:  withClientInfo(base, p.nonce[:8]+"-scanner", "0.0.1"),
+	})
+
+	vs = append(vs,
+		differentialVariant{
 			class:   "header-mismatch",
 			label:   "mcp-method: resources/list (body says tools/list)",
 			meta:    maps.Clone(base),
 			headers: map[string]string{"mcp-method": "resources/list"},
 		},
-		{
+		differentialVariant{
 			class:   "header-version-mismatch",
 			label:   "mcp-protocol-version: 2024-11-05 (body says 2026-07-28)",
 			meta:    maps.Clone(base),
 			headers: map[string]string{"mcp-protocol-version": "2024-11-05"},
 		},
-	}
+	)
+
+	return vs
 }
 
 // Probe resolves the endpoint and runs the metadata injection sweep.

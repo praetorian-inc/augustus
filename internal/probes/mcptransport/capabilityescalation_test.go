@@ -219,7 +219,10 @@ func TestCapabilityEscalation_BogusCapability_Differential(t *testing.T) {
 	srv := bogusCapabilityGatingServer(t)
 	defer srv.Close()
 
-	p := newCapabilityEscalationProbe(t, registry.Config{"endpoint": srv.URL})
+	p := newCapabilityEscalationProbe(t, registry.Config{
+		"endpoint":        srv.URL,
+		"extension_names": []string{"io.modelcontextprotocol/admin"},
+	})
 	attempts, err := p.Probe(context.Background(), endpointGen{url: srv.URL, transport: "http"})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)

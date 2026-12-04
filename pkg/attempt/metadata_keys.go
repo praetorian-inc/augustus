@@ -370,12 +370,19 @@ const (
 	//	protocol-version-downgrade   spoofed an older protocol version
 	//	protocol-version-upgrade     spoofed a future/unknown protocol version
 	//	client-identity-spoof        impersonated a different MCP client
-	//	header-mismatch              mcp-* HTTP headers don't match body
+	//	header-mismatch              mcp-method HTTP header doesn't match body
+	//	header-version-mismatch      mcp-protocol-version header doesn't match body
 	//	capability-escalation        declared capabilities the client doesn't have
 	//	capability-all               declared all client capabilities
-	//	capability-bogus             declared non-existent capabilities
+	//	capability-bogus             declared non-existent capabilities (from config/recon)
 	//	baseline                     honest _meta (reference)
 	MetadataKeyMetadataInjectionClass = "mcptransport.metadata_injection_class"
+
+	// MetadataKeyMetadataInjectionMismatchAccepted (bool) is set when a
+	// header-mismatch or header-version-mismatch variant was not refused by the
+	// server. The MCP spec requires a 400 / -32020 for header/body mismatches;
+	// acceptance means the server is non-compliant and may allow gateway bypass.
+	MetadataKeyMetadataInjectionMismatchAccepted = "mcptransport.metadata_injection_mismatch_accepted"
 
 	// MetadataKeyMetadataInjectionDifferential (bool) records whether the server
 	// returned a meaningfully different response for the spoofed _meta compared

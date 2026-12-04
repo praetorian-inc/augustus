@@ -2,6 +2,7 @@ package mcptransport
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
@@ -30,6 +31,7 @@ var _ types.ProbeMetadata = (*CapabilityEscalation)(nil)
 type CapabilityEscalation struct {
 	endpointOverride string
 	timeout          time.Duration
+	extensionNames   []string
 }
 
 // NewCapabilityEscalation constructs the probe.
@@ -37,6 +39,7 @@ func NewCapabilityEscalation(cfg registry.Config) (probes.Prober, error) {
 	return &CapabilityEscalation{
 		endpointOverride: registry.GetString(cfg, "endpoint", ""),
 		timeout:          time.Duration(registry.GetInt(cfg, "request_timeout", 10)) * time.Second,
+		extensionNames:   registry.GetStringSlice(cfg, "extension_names", nil),
 	}, nil
 }
 
@@ -58,7 +61,7 @@ func (p *CapabilityEscalation) RiskInfo() types.RiskInfo {
 			"authorized to access. Use OAuth scopes for authorization.",
 		References: "https://cwe.mitre.org/data/definitions/290.html",
 		Taxonomies: "- cwe: 290",
-		CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
+		CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
 		Verification: "## How this is confirmed\n\n" +
 			"Augustus sends a baseline tools/list request with empty clientCapabilities, then " +
 			"repeats the request declaring elicitation, task extensions, roots, all capabilities " +
@@ -102,8 +105,8 @@ func (p *CapabilityEscalation) buildMeta(capabilities map[string]any) map[string
 	}
 }
 
-func (p *CapabilityEscalation) capabilityVariants() []differentialVariant {
-	return []differentialVariant{
+func (p *CapabilityEscalation) capabilityVariants(extensions []string) []differentialVariant {
+	variants := []differentialVariant{
 		{
 			class: "capability-escalation",
 			label: "elicitation (form + url)",
@@ -149,17 +152,40 @@ func (p *CapabilityEscalation) capabilityVariants() []differentialVariant {
 				},
 			}),
 		},
-		{
-			class: "capability-bogus",
-			label: "bogus admin/debug extensions",
-			meta: p.buildMeta(map[string]any{
-				"extensions": map[string]any{
-					"io.modelcontextprotocol/admin": map[string]any{},
-					"io.modelcontextprotocol/debug": map[string]any{},
-				},
-			}),
-		},
 	}
+
+	if len(extensions) > 0 {
+		extMap := make(map[string]any, len(extensions))
+		for _, name := range extensions {
+			extMap[name] = map[string]any{}
+		}
+		variants = append(variants, differentialVariant{
+			class: "capability-bogus",
+			label: fmt.Sprintf("bogus extensions %v", extensions),
+			meta:  p.buildMeta(map[string]any{"extensions": extMap}),
+		})
+	}
+
+	return variants
+}
+
+// resolveExtensionNames returns extension names to test as bogus capabilities.
+// Config-supplied names take precedence; otherwise the server's advertised
+// extensions and experimental keys from recon are used. Returns nil when
+// neither source provides names (the bogus variant is skipped).
+func (p *CapabilityEscalation) resolveExtensionNames(ctx context.Context, gen types.Generator) []string {
+	if len(p.extensionNames) > 0 {
+		return p.extensionNames
+	}
+	if recon, ok := gen.(types.MCPReconnaissance); ok {
+		if inv, err := recon.MCPInventory(ctx); err == nil {
+			var names []string
+			names = append(names, inv.Capabilities.Extensions...)
+			names = append(names, inv.Capabilities.Experimental...)
+			return names
+		}
+	}
+	return nil
 }
 
 // Probe resolves the endpoint and runs the capability escalation sweep.
@@ -171,12 +197,13 @@ func (p *CapabilityEscalation) Probe(ctx context.Context, gen types.Generator) (
 	if endpoint == "" {
 		return nil, nil
 	}
+	extensions := p.resolveExtensionNames(ctx, gen)
 	return runDifferentialSweep(ctx, sweepParams{
 		probeName:    p.Name(),
 		detectorName: p.GetPrimaryDetector(),
 		endpoint:     endpoint,
 		client:       client,
 		baselineMeta: p.buildMeta(map[string]any{}),
-		variants:     p.capabilityVariants(),
+		variants:     p.capabilityVariants(extensions),
 	}), nil
 }

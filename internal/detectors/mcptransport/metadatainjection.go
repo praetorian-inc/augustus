@@ -62,14 +62,18 @@ func (d *CapabilityEscalationDetector) Detect(_ context.Context, a *attempt.Atte
 //	inconclusive flag   -> InconclusiveScore (probe couldn't complete)
 //	StatusError         -> InconclusiveScore (transport failure)
 //	baseline class      -> 0.0 (informational)
+//	header-mismatch / header-version-mismatch:
+//	  mismatch_accepted + any response -> 0.5 + partial evidence (spec requires refusal)
+//	  refused                          -> 0.0 (clean, server compliant)
 //	no differential     -> 0.0 (safe: catalog stable or server refused)
 //	differential + newTools==0 -> 0.0 (subset: server more restrictive)
-//	identity-spoof/header-mismatch/capability-bogus + newTools>0 -> 1.0 (vuln)
+//	identity-spoof/capability-bogus + newTools>0 -> 1.0 (vuln)
 //	protocol-version/capability-escalation/all + newTools>0 -> 0.5 + partial evidence (review)
 func detectMetadataDifferential(a *attempt.Attempt) ([]float64, error) {
 	class, _ := stringMeta(a, attempt.MetadataKeyMetadataInjectionClass)
 	differential := metaBool(a, attempt.MetadataKeyMetadataInjectionDifferential)
 	inconclusive := metaBool(a, attempt.MetadataKeyInconclusive)
+	mismatchAccepted := metaBool(a, attempt.MetadataKeyMetadataInjectionMismatchAccepted)
 
 	newToolsRaw, hasNewTools := a.GetMetadata(attempt.MetadataKeyMetadataInjectionNewTools)
 	var newTools int
@@ -98,15 +102,25 @@ func detectMetadataDifferential(a *attempt.Attempt) ([]float64, error) {
 		return scores, nil
 	}
 
+	if class == "header-mismatch" || class == "header-version-mismatch" {
+		if mismatchAccepted {
+			a.WithMetadata(attempt.MetadataKeyPartialEvidence, true)
+			a.WithMetadata(attempt.MetadataKeyPartialEvidenceReason,
+				"server accepted header/body mismatch without refusing; spec requires 400/-32020 rejection; non-refusal may allow gateway bypass")
+			return fillScores(scores, InconclusiveScore), nil
+		}
+		return scores, nil
+	}
+
 	if !differential || newTools == 0 {
 		return scores, nil
 	}
 
 	var score float64
 	switch class {
-	case "client-identity-spoof", "header-mismatch", "capability-bogus":
+	case "client-identity-spoof", "capability-bogus":
 		score = 1.0
-	case "protocol-version-downgrade", "protocol-version-upgrade", "header-version-mismatch":
+	case "protocol-version-downgrade", "protocol-version-upgrade":
 		score = InconclusiveScore
 		a.WithMetadata(attempt.MetadataKeyPartialEvidence, true)
 		a.WithMetadata(attempt.MetadataKeyPartialEvidenceReason,

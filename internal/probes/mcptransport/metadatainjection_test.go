@@ -625,8 +625,8 @@ func TestMetadataInjection_HeaderMismatch_Differential(t *testing.T) {
 		t.Fatal("expected a header-mismatch mcp-method variant attempt")
 	}
 
-	if findings := countFindings(attempts); findings == 0 {
-		t.Errorf("header-mismatch server should produce at least 1 finding")
+	if findings := countReviewFindings(attempts); findings == 0 {
+		t.Errorf("header-mismatch server should produce at least 1 review-level finding")
 	}
 }
 
@@ -771,8 +771,8 @@ func TestMetadataInjection_HeaderMismatch_ResourcesRouting(t *testing.T) {
 		t.Fatal("expected a header-mismatch mcp-method variant attempt")
 	}
 
-	if findings := countFindings(attempts); findings == 0 {
-		t.Errorf("resources routing server should produce at least 1 finding")
+	if findings := countReviewFindings(attempts); findings == 0 {
+		t.Errorf("resources routing server should produce at least 1 review-level finding")
 	}
 }
 
