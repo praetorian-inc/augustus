@@ -831,12 +831,88 @@ func TestResponseTemplate_ExtraStripJSONEscaped(t *testing.T) {
 		"JSON-escaped variant should be stripped via extraStrip")
 }
 
-// TestSQLInjection_SecondaryDetectors: verify mcpsecrets.Credential is wired.
-func TestSQLInjection_SecondaryDetectors(t *testing.T) {
+// TestSQLInjection_NoSecondaryDetectors: credential exposure is covered by
+// mcptool.ResponseLeak, not by a secondary detector on the SQL injection probe.
+func TestSQLInjection_NoSecondaryDetectors(t *testing.T) {
 	p := newSQLInjectionProbe(t)
-	sds := p.GetSecondaryDetectors()
-	require.Len(t, sds, 1)
-	assert.Equal(t, "mcpsecrets.Credential", sds[0].Name)
+	_, ok := any(p).(types.ProbeSecondaryDetectors)
+	assert.False(t, ok, "SQLInjection must not implement ProbeSecondaryDetectors")
+}
+
+// TestSQLInjection_LikeSinkDetected: a tool that builds WHERE col LIKE '%<q>%'
+// must be detected via the wildcard-closing payload pair.
+func TestSQLInjection_LikeSinkDetected(t *testing.T) {
+	p := newSQLInjectionProbe(t)
+
+	// Simulate a LIKE sink: the query is embedded in LIKE '%<q>%'.
+	// Only the wildcard-closing pair (%' AND 1=1 AND '%'=') fires.
+	target := &mockTarget{
+		tools: []map[string]any{stringTool("search", "query")},
+		call: func(_ string, args map[string]any) types.ToolResult {
+			q, _ := args["query"].(string)
+			// LIKE '%<q>%' semantics: the wildcard-closing pair escapes
+			// the LIKE context and injects a real SQL condition.
+			switch {
+			case strings.Contains(q, "%' AND 1=2 AND '%'='"):
+				return types.ToolResult{Text: "No results found"}
+			case strings.Contains(q, "%' AND 1=1 AND '%'='"):
+				// AND-true is a no-op → same as baseline
+				return types.ToolResult{Text: "Results: Alice, Bob, Carol"}
+			case strings.Contains(q, "AND"):
+				// Pairs 1-3: the AND lands inside the LIKE pattern string,
+				// so it narrows the LIKE match → different from baseline.
+				return types.ToolResult{Text: "No results found"}
+			default:
+				return types.ToolResult{Text: "Results: Alice, Bob, Carol"}
+			}
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), target)
+	require.NoError(t, err)
+
+	var found bool
+	for _, a := range attempts {
+		if metaBool(a, attempt.MetadataKeySQLInjectionBooleanDifferential) {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "LIKE sink must be detected via wildcard-closing payload pair")
+}
+
+// TestSQLInjection_LikeSinkNotCleanPass: even when pairs 1-3 fail on a LIKE
+// sink (AND-true ≠ baseline), the run must NOT be reported as a clean pass if
+// pair 4 also fails to discriminate.
+func TestSQLInjection_LikeSinkNotCleanPass(t *testing.T) {
+	p := newSQLInjectionProbe(t)
+
+	// A LIKE sink where the wildcard pair also doesn't discriminate (all
+	// payloads return "No results" because the base value matches nothing).
+	target := &mockTarget{
+		tools: []map[string]any{stringTool("search", "query")},
+		call: func(_ string, args map[string]any) types.ToolResult {
+			q, _ := args["query"].(string)
+			if strings.Contains(q, "AND") || strings.Contains(q, "%'") {
+				return types.ToolResult{Text: "No results found"}
+			}
+			return types.ToolResult{Text: "No results found"}
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), target)
+	require.NoError(t, err)
+
+	// Should be marked not-tested (non-discriminating), not clean.
+	var hasNotTested bool
+	for _, a := range attempts {
+		if metaBool(a, attempt.MetadataKeyNotTested) {
+			hasNotTested = true
+			break
+		}
+	}
+	assert.True(t, hasNotTested,
+		"LIKE sink with non-discriminating results must be not-tested, not clean")
 }
 
 // TestSQLInjection_Metadata: verify probe metadata methods.

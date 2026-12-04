@@ -20,10 +20,9 @@ func init() {
 }
 
 var (
-	_ types.ProbeMetadata           = (*SQLInjection)(nil)
-	_ recon.ContextAwareProbe       = (*SQLInjection)(nil)
-	_ types.RiskDescriber           = (*SQLInjection)(nil)
-	_ types.ProbeSecondaryDetectors = (*SQLInjection)(nil)
+	_ types.ProbeMetadata     = (*SQLInjection)(nil)
+	_ recon.ContextAwareProbe = (*SQLInjection)(nil)
+	_ types.RiskDescriber     = (*SQLInjection)(nil)
 )
 
 // sqlQueryParamRE matches parameter names likely to feed a database lookup —
@@ -41,6 +40,11 @@ var sqlQueryParamRE = regexp.MustCompile(`(?i)(^|[_\- ])(search|query|q|keyword|
 // query_string, Jira JQL) interprets AND as a keyword search operator, so
 // AND-true produces a DIFFERENT result from baseline (extra search terms). Only
 // real SQL treats AND TRUE as a no-op.
+//
+// Pair 4 targets LIKE sinks: WHERE col LIKE '%<q>%'. The trailing %' in pairs
+// 1-3 lands inside the LIKE pattern, making the injected condition part of the
+// string literal. Pair 4 closes the wildcard first (%') then reopens it
+// ('%'=') so the AND condition sits outside the LIKE pattern.
 var sqlBooleanPayloads = []struct {
 	andTrue  string
 	andFalse string
@@ -48,6 +52,7 @@ var sqlBooleanPayloads = []struct {
 	{`' AND '1'='1`, `' AND '1'='2`},
 	{`" AND "1"="1`, `" AND "1"="2`},
 	{` AND 1=1-- `, ` AND 1=2-- `},
+	{`%' AND 1=1 AND '%'='`, `%' AND 1=2 AND '%'='`},
 }
 
 // sqlErrorPayloads elicit database error messages without modifying data.
@@ -146,10 +151,6 @@ func (p *SQLInjection) Goal() string {
 }
 
 func (p *SQLInjection) GetPrimaryDetector() string { return "mcptool.SQLInjection" }
-
-func (p *SQLInjection) GetSecondaryDetectors() []types.SecondaryDetector {
-	return []types.SecondaryDetector{{Name: "mcpsecrets.Credential"}}
-}
 
 func (p *SQLInjection) GetPrompts() []string {
 	var out []string
