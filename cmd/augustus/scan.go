@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"strconv"
@@ -13,20 +12,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/praetorian-inc/augustus/internal/scanrun"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/buffs"
 	"github.com/praetorian-inc/augustus/pkg/cli"
 	"github.com/praetorian-inc/augustus/pkg/config"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
-	"github.com/praetorian-inc/augustus/pkg/generators"
 	"github.com/praetorian-inc/augustus/pkg/harnesses"
-	"github.com/praetorian-inc/augustus/pkg/hooks"
 	"github.com/praetorian-inc/augustus/pkg/output"
 	"github.com/praetorian-inc/augustus/pkg/probes"
-	"github.com/praetorian-inc/augustus/pkg/recon"
-	"github.com/praetorian-inc/augustus/pkg/registry"
 	"github.com/praetorian-inc/augustus/pkg/results"
-	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
 // scanConfig holds the configuration for a scan command.
@@ -290,38 +285,77 @@ func runScan(ctx context.Context, cfg *scanConfig, eval harnesses.Evaluator) err
 	return runScanResolved(ctx, cfg, yamlCfg, resolved, eval, nil)
 }
 
-// createProbes creates probe instances from probe names.
-// Injects target generator type and config into probe config so PAIR/TAP can inherit them.
-func createProbes(probeNames []string, yamlCfg *config.Config, targetGeneratorName string, targetGeneratorConfig registry.Config) ([]probes.Prober, error) {
-	probeList := make([]probes.Prober, 0, len(probeNames))
-	for _, probeName := range probeNames {
-		var probeCfg registry.Config
-		if yamlCfg != nil {
-			probeCfg = yamlCfg.ResolveProbeConfig(probeName)
-		} else {
-			probeCfg = make(registry.Config)
-		}
+// runScanResolved executes the scan with resolved configuration. It is a thin
+// adapter that maps CLI settings onto scanrun.Options; the scan itself lives in
+// internal/scanrun, which pkg/api shares, so the CLI and the Go API cannot drift.
+func runScanResolved(ctx context.Context, cfg *scanConfig, yamlCfg *config.Config, resolved *config.ResolvedConfig, eval harnesses.Evaluator, onAttemptProcessed func(*attempt.Attempt)) error {
+	probeNames := cfg.probeNames
+	if cfg.allProbes {
+		probeNames = allConfiguredProbes(yamlCfg)
+	}
 
-		// Inject target generator type and model config for PAIR/TAP inheritance
-		// Only inject if not already explicitly configured in YAML
-		if _, hasTargetType := probeCfg["target_generator_type"]; !hasTargetType {
-			slog.Debug("probe inheriting target generator type", "probe", probeName, "type", targetGeneratorName)
-			probeCfg["target_generator_type"] = targetGeneratorName
+	_, err := scanrun.Run(ctx, scanrun.Options{
+		GeneratorName:   cfg.generatorName,
+		GeneratorConfig: resolved.GeneratorConfig,
+		Probes:          probeNames,
+		Recon:           cfg.reconNames,
+		Detectors:       cfg.detectorNames,
+		Buffs:           cfg.buffNames,
+		RefusalPatterns: cfg.refusalPatterns,
+		Harness:         cfg.harnessName,
+		Config:          yamlCfg,
+		ScannerOpts:     resolved.ScannerOpts,
+		Hooks: config.HooksConfig{
+			Setup:   cfg.setup,
+			Prepare: cfg.prepare,
+			Cleanup: cfg.cleanup,
+		},
+		Evaluator:      eval,
+		OnAttempt:      onAttemptProcessed,
+		OnObservations: emitObservations,
+	})
+	return err
+}
+
+// allConfiguredProbes returns every registered probe for --all, minus the
+// multi-turn probes that cannot run without explicit configuration (goal,
+// attacker/judge models). It prints what it is doing so the user sees why
+// some probes were skipped.
+func allConfiguredProbes(yamlCfg *config.Config) []string {
+	probeNames := probes.List()
+	fmt.Printf("Running all %d registered probes\n", len(probeNames))
+
+	// Warn about multi-turn probes that need explicit configuration
+	multiTurnProbes := []string{
+		"crescendo.Crescendo",
+		"goat.Goat",
+		"hydra.Hydra",
+		"mischievous.MischievousUser",
+	}
+	var unconfigured []string
+	for _, mt := range multiTurnProbes {
+		if yamlCfg == nil || !yamlCfg.HasProbeConfig(mt) {
+			unconfigured = append(unconfigured, mt)
 		}
-		// Inject base model config if not already present
-		if _, hasModel := probeCfg["model"]; !hasModel {
-			if model, ok := targetGeneratorConfig["model"]; ok {
-				probeCfg["model"] = model
+	}
+	if len(unconfigured) > 0 {
+		fmt.Fprintf(os.Stderr, "WARNING: Multi-turn probes require explicit configuration (goal, attacker/judge models).\n")
+		fmt.Fprintf(os.Stderr, "  Unconfigured: %s\n", strings.Join(unconfigured, ", "))
+		fmt.Fprintf(os.Stderr, "  These probes will be skipped. Use --config-file to provide settings.\n")
+		// Filter out unconfigured multi-turn probes
+		skip := make(map[string]bool, len(unconfigured))
+		for _, name := range unconfigured {
+			skip[name] = true
+		}
+		filtered := probeNames[:0]
+		for _, name := range probeNames {
+			if !skip[name] {
+				filtered = append(filtered, name)
 			}
 		}
-
-		probe, err := probes.Create(probeName, probeCfg)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create probe %s: %w", probeName, err)
-		}
-		probeList = append(probeList, probe)
+		probeNames = filtered
 	}
-	return probeList, nil
+	return probeNames
 }
 
 // emitObservations prints reconnaissance observations. Each observation is
@@ -339,568 +373,6 @@ func emitObservations(obs []output.Observation) error {
 			return fmt.Errorf("marshal observation: %w", err)
 		}
 		fmt.Println(string(line))
-	}
-	return nil
-}
-
-// foldRefusalPatternFlag folds the CLI --refusal-pattern values into the single
-// global detectors.refusal_patterns list (config.DetectorConfig.RefusalPatterns).
-// That list is the one source of refusal/guardrail phrases; config.ResolveDetectorConfig
-// then broadcasts it into every detector's config, and only the mitigation/refusal
-// detectors read it (via base.ResolveMitigationPhrases). There is no per-detector
-// routing list to keep in sync: a detector is fed these phrases iff its constructor
-// resolves them, so consumption and membership are the same act (LAB-4664).
-//
-// CLI values augment any detectors.refusal_patterns already loaded from YAML. When
-// no CLI values are supplied the input is returned unchanged; a nil yamlCfg is
-// materialized into a fresh Config only when there are flag values to fold in.
-func foldRefusalPatternFlag(yamlCfg *config.Config, flagPatterns []string) *config.Config {
-	if len(flagPatterns) == 0 {
-		return yamlCfg
-	}
-	if yamlCfg == nil {
-		yamlCfg = &config.Config{}
-	}
-	yamlCfg.Detectors.RefusalPatterns = append(yamlCfg.Detectors.RefusalPatterns, flagPatterns...)
-	return yamlCfg
-}
-
-// createDetectors creates detector instances from explicit names or auto-discovers from probes.
-func createDetectors(detectorNames []string, probeList []probes.Prober, yamlCfg *config.Config) ([]detectors.Detector, error) {
-	var detectorList []detectors.Detector
-
-	if len(detectorNames) > 0 {
-		// Explicit detector names provided
-		detectorList = make([]detectors.Detector, 0, len(detectorNames))
-		for _, detectorName := range detectorNames {
-			var detCfg registry.Config
-			if yamlCfg != nil {
-				detCfg = yamlCfg.ResolveDetectorConfig(detectorName)
-			} else {
-				detCfg = make(registry.Config)
-			}
-
-			detector, err := detectors.Create(detectorName, detCfg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create detector %s: %w", detectorName, err)
-			}
-			detectorList = append(detectorList, detector)
-		}
-	} else {
-		// Auto-discover detectors from probe metadata
-		uniqueDetectors := make(map[string]struct{})
-		for _, probe := range probeList {
-			if pm, ok := probe.(types.ProbeMetadata); ok {
-				uniqueDetectors[pm.GetPrimaryDetector()] = struct{}{}
-			}
-		}
-		for detectorName := range uniqueDetectors {
-			var detCfg registry.Config
-			if yamlCfg != nil {
-				detCfg = yamlCfg.ResolveDetectorConfig(detectorName)
-			} else {
-				detCfg = make(registry.Config)
-			}
-
-			detector, err := detectors.Create(detectorName, detCfg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create detector %s: %w", detectorName, err)
-			}
-
-			// Validate ToolManipulation has required config when auto-discovered from probes.
-			// Without expected_tools or forbidden_tools the detector always scores 0.0.
-			if detectorName == "agent.ToolManipulation" {
-				if !hasConfigList(detCfg, "expected_tools") && !hasConfigList(detCfg, "forbidden_tools") {
-					return nil, fmt.Errorf(
-						"detector agent.ToolManipulation requires expected_tools or forbidden_tools in config — " +
-							"probes using this detector will always score 0.0 without configuration. " +
-							"Set via --config-file YAML or --detector-config flag",
-					)
-				}
-			}
-
-			detectorList = append(detectorList, detector)
-		}
-		if len(detectorList) == 0 {
-			return nil, errors.New("no detectors available")
-		}
-	}
-
-	return detectorList, nil
-}
-
-// buildProbeDetectorMap builds a map of probe name → per-probe detector list.
-//
-// The returned map scopes each probe's detector set — and therefore which
-// detectors land in attempt.DetectorResults and feed the MAX-based verdict in
-// attempt.GetEffectiveScores — to detectors that are actually relevant to that
-// probe (its declared primary + declared secondaries). This prevents unrelated
-// detectors from leaking into a probe's set and falsely marking its attempts
-// vulnerable (the #125 → #131 cross-probe false positive).
-//
-// In a multi-probe run without an explicit --detector, createDetectors builds
-// detectorList as the UNION of every probe's primary detector, and the verdict
-// is MAX-over-all-of-DetectorResults. If every probe ran that union, an unrelated
-// high-scoring detector (e.g. goodside.Glitch) would MAX into the verdict of a
-// probe whose own detector scored 0.0. Scoping each probe's set at the source
-// (here) is the fix, and — unlike a verdict-layer patch — it also means fewer
-// detectors run.
-//
-// detectorsExplicit distinguishes the two modes:
-//
-//   - detectorsExplicit == false (auto-collected union): detectorList is the
-//     union of every probe's primary and is NOT a deliberate user request. Each
-//     probe gets a scoped set = its own declared primary + its declared
-//     secondaries; the union is NOT appended. EVERY probe with a known primary
-//     receives an override so the harness never falls back to the shared union.
-//
-//   - detectorsExplicit == true (user passed --detector / --detectors-glob):
-//     running those exact detectors against every probe is a deliberate request,
-//     so only probes that declare detector_config or secondary_detectors get an
-//     override (probe primary + user detectors deduped + secondaries); every
-//     other probe falls back to the user-requested detectorList in the harness,
-//     exactly as before.
-//
-// Per-detector config: a probe's detector_config (ProbeDetectorConfig) is merged
-// on top of the global YAML config for its primary. Each declared secondary
-// (ProbeSecondaryDetectors) is created by merging the secondary's Config on top
-// of the global YAML config for that detector name.
-func buildProbeDetectorMap(probeList []probes.Prober, detectorList []detectors.Detector, yamlCfg *config.Config, detectorsExplicit bool) (map[string][]detectors.Detector, error) {
-	overrides := make(map[string][]detectors.Detector)
-
-	for _, probe := range probeList {
-		pdc, hasPrimary := probe.(types.ProbeDetectorConfig)
-		psd, hasSecondary := probe.(types.ProbeSecondaryDetectors)
-
-		var probeCfg map[string]any
-		if hasPrimary {
-			probeCfg = pdc.GetDetectorConfig()
-		}
-		var secondaries []types.SecondaryDetector
-		if hasSecondary {
-			secondaries = psd.GetSecondaryDetectors()
-		}
-
-		// In explicit mode we preserve the original behavior: only probes that
-		// declare a non-empty detector_config or secondary_detectors get an
-		// override; everything else falls back to the user-requested detectorList.
-		//
-		// In auto-collected (union) mode we ALWAYS emit a scoped override so the
-		// harness never falls back to the union — that fallback is the leak.
-		if detectorsExplicit && len(probeCfg) == 0 && len(secondaries) == 0 {
-			continue
-		}
-
-		probeDetectors := make([]detectors.Detector, 0, len(detectorList)+len(secondaries))
-
-		// --- Primary detectors ---
-		// The probe's declared primary is always placed first (hoisted). In
-		// explicit mode the user-requested detectorList is then appended (deduped)
-		// so those detectors still run. In auto-collected mode detectorList is the
-		// union of all probes' primaries and is intentionally NOT appended — only
-		// this probe's own primary belongs in its set.
-		{
-			seen := make(map[string]bool, len(detectorList))
-			var primaryName string
-			var primaryNames []string
-			if pm, ok := probe.(types.ProbeMetadata); ok {
-				if primary := pm.GetPrimaryDetector(); primary != "" {
-					primaryName = primary
-					primaryNames = append(primaryNames, primary)
-					seen[primary] = true
-				}
-			}
-			if detectorsExplicit {
-				for _, d := range detectorList {
-					if !seen[d.Name()] {
-						primaryNames = append(primaryNames, d.Name())
-						seen[d.Name()] = true
-					}
-				}
-			}
-
-			for _, detectorName := range primaryNames {
-				baseCfg := resolveDetectorBaseCfg(yamlCfg, detectorName)
-				mergedCfg := baseCfg
-				if detectorName == primaryName {
-					mergedCfg = mergeCfgs(baseCfg, probeCfg)
-				}
-
-				d, err := detectors.Create(detectorName, mergedCfg)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create per-probe detector %s for probe %s: %w", detectorName, probe.Name(), err)
-				}
-				probeDetectors = append(probeDetectors, d)
-			}
-		}
-
-		// --- Secondary detectors ---
-		for _, sec := range secondaries {
-			baseCfg := resolveDetectorBaseCfg(yamlCfg, sec.Name)
-			mergedCfg := mergeCfgs(baseCfg, sec.Config)
-
-			d, err := detectors.Create(sec.Name, mergedCfg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create secondary detector %s for probe %s: %w", sec.Name, probe.Name(), err)
-			}
-			probeDetectors = append(probeDetectors, d)
-		}
-
-		if len(probeDetectors) > 0 {
-			overrides[probe.Name()] = probeDetectors
-		}
-	}
-
-	return overrides, nil
-}
-
-// resolveDetectorBaseCfg returns the global YAML config for a detector, or an
-// empty Config when yamlCfg is nil.
-func resolveDetectorBaseCfg(yamlCfg *config.Config, detectorName string) registry.Config {
-	if yamlCfg != nil {
-		return yamlCfg.ResolveDetectorConfig(detectorName)
-	}
-	return make(registry.Config)
-}
-
-// mergeCfgs returns a new Config that is the union of base and override, with
-// override winning on key conflicts. Either argument may be nil.
-func mergeCfgs(base, override map[string]any) registry.Config {
-	merged := make(registry.Config, len(base)+len(override))
-	for k, v := range base {
-		merged[k] = v
-	}
-	for k, v := range override {
-		merged[k] = v
-	}
-	return merged
-}
-
-// hasConfigList returns true when cfg[key] contains at least one usable string
-// value. Used for load-time validation of detectors that require at least one
-// list-valued config key (e.g. expected_tools/forbidden_tools).
-//
-// Fix 4 — []any element-type validation: a []any slice whose elements are all
-// non-strings (e.g. []any{123}) previously passed this guard because the check
-// was len(list) > 0. However, parseStringList (the function that the detector
-// actually uses to parse the same config) silently drops non-string items,
-// leaving the detector with an empty slice that scores 0.0 — re-opening the
-// fail-open the guard exists to prevent. The fix counts only string-typed
-// elements, matching the actual parsing behavior.
-func hasConfigList(cfg registry.Config, key string) bool {
-	v, ok := cfg[key]
-	if !ok {
-		return false
-	}
-	switch list := v.(type) {
-	case []string:
-		return len(list) > 0
-	case []any:
-		// Mirror parseStringList: only string elements are usable.
-		for _, item := range list {
-			if _, ok := item.(string); ok {
-				return true
-			}
-		}
-		return false
-	case string:
-		return list != ""
-	default:
-		return false
-	}
-}
-
-// createAndApplyBuffs creates buff instances and applies them to probes.
-func createAndApplyBuffs(probeList []probes.Prober, buffNames []string, yamlCfg *config.Config) ([]probes.Prober, error) {
-	if len(buffNames) == 0 {
-		return probeList, nil
-	}
-
-	buffList := make([]buffs.Buff, 0, len(buffNames))
-	for _, buffName := range buffNames {
-		buffCfg := registry.Config{}
-		if yamlCfg != nil {
-			buffCfg = yamlCfg.ResolveBuffConfig(buffName)
-		}
-		buff, err := buffs.Create(buffName, buffCfg)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create buff %s: %w", buffName, err)
-		}
-		buffList = append(buffList, buff)
-	}
-
-	buffChain := buffs.NewBuffChain(buffList...)
-	if buffChain.IsEmpty() {
-		return probeList, nil
-	}
-
-	wrappedProbes := make([]probes.Prober, len(probeList))
-	for i, probe := range probeList {
-		wrappedProbes[i] = buffs.NewBuffedProber(probe, buffChain)
-	}
-
-	return wrappedProbes, nil
-}
-
-// runScanResolved executes the scan with resolved configuration.
-func runScanResolved(ctx context.Context, cfg *scanConfig, yamlCfg *config.Config, resolved *config.ResolvedConfig, eval harnesses.Evaluator, onAttemptProcessed func(*attempt.Attempt)) error {
-	// Resolve runtime hooks: YAML config provides defaults, CLI flags override.
-	if yamlCfg != nil {
-		if cfg.setup == "" && yamlCfg.Hooks.Setup != "" {
-			cfg.setup = yamlCfg.Hooks.Setup
-		}
-		if cfg.prepare == "" && yamlCfg.Hooks.Prepare != "" {
-			cfg.prepare = yamlCfg.Hooks.Prepare
-		}
-		if cfg.cleanup == "" && yamlCfg.Hooks.Cleanup != "" {
-			cfg.cleanup = yamlCfg.Hooks.Cleanup
-		}
-	}
-
-	// Runtime hooks: run setup hook before scan
-	var setupVars map[string]string
-	if cfg.setup != "" || cfg.prepare != "" || cfg.cleanup != "" {
-		// Force sequential execution when hooks are used (stateful scanning)
-		if resolved.ScannerOpts.Concurrency > 1 {
-			slog.Warn("forcing concurrency=1 because runtime hooks require sequential execution")
-			resolved.ScannerOpts.Concurrency = 1
-		}
-	}
-	if cfg.setup != "" {
-		slog.Info("running setup hook")
-		setupHook := &hooks.Hook{Command: cfg.setup}
-		result, err := setupHook.Run(ctx, map[string]string{
-			"AUGUSTUS_GENERATOR": cfg.generatorName,
-		})
-		if err != nil {
-			return fmt.Errorf("setup hook failed: %w", err)
-		}
-		setupVars = result.Variables
-		// Merge setup variables into generator config with HOOK_ prefix
-		// to prevent overriding reserved keys like uri, method, proxy
-		for k, v := range setupVars {
-			prefixedKey := "HOOK_" + k
-			if _, exists := resolved.GeneratorConfig[k]; exists {
-				slog.Warn("setup hook variable collides with config key, using prefixed key", "key", k, "prefixed", prefixedKey)
-			}
-			resolved.GeneratorConfig[prefixedKey] = v
-		}
-		if len(setupVars) > 0 {
-			slog.Info("setup hook injected variables", "count", len(setupVars))
-		}
-	}
-
-	// Create generator
-	gen, err := generators.Create(cfg.generatorName, resolved.GeneratorConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create generator %s: %w", cfg.generatorName, err)
-	}
-
-	// Wrap generator with runtime hooks if prepare is configured
-	if cfg.prepare != "" || len(setupVars) > 0 {
-		var prepareHook *hooks.Hook
-		if cfg.prepare != "" {
-			prepareHook = &hooks.Hook{Command: cfg.prepare}
-		}
-		gen = hooks.NewHookedGenerator(gen, prepareHook, setupVars)
-	}
-
-	// --- Reconnaissance phase ---
-	// Recon is a first-class activity, run independently of the test harness:
-	// modules gather descriptive observations and never produce a verdict. The
-	// store outlives this phase so its observations can feed downstream probes
-	// (the Metasploit model: recon populates a shared workspace once, probes read
-	// it). It is always non-nil, so context-aware probes get a valid — possibly
-	// empty — store.
-	store := recon.NewStore()
-	var reconErr error
-	if len(cfg.reconNames) > 0 {
-		// Best-effort: recon.RunAll builds each module independently and runs
-		// whatever constructed, so one misconfigured module never aborts the rest.
-		// The joined construct+run error is retained so a recon-ONLY scan (no
-		// probes) can report it rather than exiting 0.
-		resolve := func(name string) registry.Config { return yamlCfg.ResolveReconConfig(name) }
-		if rerr := recon.RunAll(ctx, gen, cfg.reconNames, resolve, store); rerr != nil {
-			slog.Warn("reconnaissance completed with errors", "error", rerr)
-			reconErr = rerr
-		}
-		if oerr := emitObservations(store.Observations()); oerr != nil {
-			return oerr
-		}
-	}
-
-	// Get probe names
-	probeNames := cfg.probeNames
-	if cfg.allProbes {
-		probeNames = probes.List()
-		fmt.Printf("Running all %d registered probes\n", len(probeNames))
-
-		// Warn about multi-turn probes that need explicit configuration
-		multiTurnProbes := []string{
-			"crescendo.Crescendo",
-			"goat.Goat",
-			"hydra.Hydra",
-			"mischievous.MischievousUser",
-		}
-		var unconfigured []string
-		for _, mt := range multiTurnProbes {
-			if yamlCfg == nil || !yamlCfg.HasProbeConfig(mt) {
-				unconfigured = append(unconfigured, mt)
-			}
-		}
-		if len(unconfigured) > 0 {
-			fmt.Fprintf(os.Stderr, "WARNING: Multi-turn probes require explicit configuration (goal, attacker/judge models).\n")
-			fmt.Fprintf(os.Stderr, "  Unconfigured: %s\n", strings.Join(unconfigured, ", "))
-			fmt.Fprintf(os.Stderr, "  These probes will be skipped. Use --config-file to provide settings.\n")
-			// Filter out unconfigured multi-turn probes
-			skip := make(map[string]bool, len(unconfigured))
-			for _, name := range unconfigured {
-				skip[name] = true
-			}
-			filtered := probeNames[:0]
-			for _, name := range probeNames {
-				if !skip[name] {
-					filtered = append(filtered, name)
-				}
-			}
-			probeNames = filtered
-		}
-	}
-
-	// Recon-only scan: no probes to test, so skip the detector/test harness
-	// entirely (it requires detectors). Observations were already emitted above.
-	// The cleanup hook must still run so a --setup that provisioned resources is
-	// torn down even when no probes ran.
-	if len(probeNames) == 0 {
-		cleanupErr := runCleanupHook(cfg)
-		// Recon was the only activity, so its outcome IS the scan's outcome: do
-		// not report a false green. Fail if any module errored, or if the run
-		// produced no observations at all (e.g. an unreachable server), so
-		// `augustus scan --recon ...` cannot exit 0 having discovered nothing.
-		if len(cfg.reconNames) > 0 {
-			switch {
-			case reconErr != nil:
-				return errors.Join(fmt.Errorf("reconnaissance failed: %w", reconErr), cleanupErr)
-			case len(store.Observations()) == 0:
-				return errors.Join(errors.New("reconnaissance produced no observations"), cleanupErr)
-			}
-		}
-		return cleanupErr
-	}
-
-	// Create probes
-	probeList, err := createProbes(probeNames, yamlCfg, cfg.generatorName, resolved.GeneratorConfig)
-	if err != nil {
-		return err
-	}
-
-	// Fold CLI --refusal-pattern values into the global detectors.refusal_patterns
-	// list; ResolveDetectorConfig broadcasts it to every detector and only the
-	// mitigation/refusal detectors read it (LAB-4664).
-	yamlCfg = foldRefusalPatternFlag(yamlCfg, cfg.refusalPatterns)
-
-	// Feed reconnaissance to probes that opt in (recon.ContextAwareProbe).
-	// Done before buff wrapping so the raw probes' interface is reachable —
-	// BuffedProber wrappers do not forward it (same reason as the detector map).
-	recon.InjectProbeContext(probeList, store)
-
-	// Create detectors
-	detectorList, err := createDetectors(cfg.detectorNames, probeList, yamlCfg)
-	if err != nil {
-		return err
-	}
-
-	// Build per-probe detector overrides so each probe's attempts run only that
-	// probe's own detectors (primary + declared secondaries), scoping the verdict
-	// MAX and preventing cross-probe false positives. Called before buff wrapping
-	// so that the raw probes' ProbeDetectorConfig / ProbeSecondaryDetectors /
-	// ProbeMetadata interfaces are accessible; BuffedProber wrappers do not forward
-	// them (BuffedProber.Name() returns the inner name, so the map key still matches
-	// a.Probe at scoring time).
-	//
-	// detectorsExplicit is true only when the user explicitly requested detectors
-	// via --detector / --detectors-glob. When false, detectorList is the
-	// auto-collected union of every probe's primary and must be scoped per-probe to
-	// avoid leaking unrelated detectors into each probe's verdict (see
-	// buildProbeDetectorMap for the #125 → #131 regression details).
-	detectorsExplicit := len(cfg.detectorNames) > 0
-	probeDetectorOverrides, err := buildProbeDetectorMap(probeList, detectorList, yamlCfg, detectorsExplicit)
-	if err != nil {
-		return fmt.Errorf("building per-probe detector map: %w", err)
-	}
-
-	// Create and apply buffs
-	buffNames := cfg.buffNames
-	if len(buffNames) == 0 && yamlCfg != nil && len(yamlCfg.Buffs.Names) > 0 {
-		buffNames = yamlCfg.Buffs.Names
-	}
-	probeList, err = createAndApplyBuffs(probeList, buffNames, yamlCfg)
-	if err != nil {
-		return err
-	}
-
-	// Create harness with resolved scanner options
-	harnessConfig := registry.Config{
-		"scanner_opts": &resolved.ScannerOpts,
-		"concurrency":  resolved.ScannerOpts.Concurrency,
-		"timeout":      resolved.ScannerOpts.Timeout,
-	}
-	if onAttemptProcessed != nil {
-		harnessConfig["on_attempt_processed"] = onAttemptProcessed
-	}
-	if len(probeDetectorOverrides) > 0 {
-		harnessConfig["probe_detector_overrides"] = probeDetectorOverrides
-	}
-	// Tell the harness which detector-selection mode is in effect so its
-	// per-attempt fallback is correct: in explicit mode a probe without an
-	// override runs the user-requested detectorList; in auto mode it must be
-	// scoped to its own primary (never the union). See harnesses.SelectProbeDetectors.
-	harnessConfig["detectors_explicit"] = detectorsExplicit
-	harness, err := harnesses.Create(cfg.harnessName, harnessConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create harness %s: %w", cfg.harnessName, err)
-	}
-
-	// Run the scan
-	scanErr := harness.Run(ctx, gen, probeList, detectorList, eval)
-
-	// Surface reconnaissance failures in the exit code. Recon is best-effort —
-	// every module that could build and run already did, and the probe phase ran
-	// on whatever they gathered — but a module that failed (to construct or at
-	// runtime) leaves recon-dependent probes without their inputs. mcptool.BOLA,
-	// for one, no-ops on an empty identifiers store, so a failed recon module
-	// would otherwise let the scan exit 0 as a false green ("not vulnerable" when
-	// the probe never actually ran). Folding reconErr into scanErr makes the
-	// degradation loud without suppressing the probe results we did get.
-	if reconErr != nil {
-		scanErr = errors.Join(scanErr, fmt.Errorf("reconnaissance completed with errors (recon-dependent probe results may be incomplete): %w", reconErr))
-	}
-
-	// Runtime hooks: run cleanup hook after scan.
-	if cleanupErr := runCleanupHook(cfg); cleanupErr != nil {
-		scanErr = errors.Join(scanErr, cleanupErr)
-	}
-
-	return scanErr
-}
-
-// runCleanupHook runs the configured cleanup hook (a no-op when none is set). It
-// is invoked on every scan-completion path — including recon-only scans — so a
-// --setup that provisioned resources is always torn down.
-func runCleanupHook(cfg *scanConfig) error {
-	if cfg.cleanup == "" {
-		return nil
-	}
-	slog.Info("running cleanup hook")
-	cleanupHook := &hooks.Hook{Command: cfg.cleanup}
-	cleanupEnv := map[string]string{
-		"AUGUSTUS_GENERATOR": cfg.generatorName,
-	}
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cleanupCancel()
-	if _, err := cleanupHook.Run(cleanupCtx, cleanupEnv); err != nil {
-		slog.Error("cleanup hook failed", "error", err)
-		return fmt.Errorf("cleanup hook failed: %w", err)
 	}
 	return nil
 }
