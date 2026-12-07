@@ -166,11 +166,25 @@ func TestCollectingEvaluator_WritesFilesDespiteErroredProbes(t *testing.T) {
 	assert.True(t, strings.Contains(string(htmlData), "Errored"), "HTML summary should include Errored")
 }
 
+// isProbesErrored is a leaf that matches the sentinel through an Is method
+// rather than by identity.
+type isProbesErrored struct{}
+
+func (isProbesErrored) Error() string        { return "custom errored-probes error" }
+func (isProbesErrored) Is(target error) bool { return target == errProbesErrored }
+
+// multiErr is a hand-rolled Unwrap() []error implementation (not errors.Join).
+type multiErr []error
+
+func (m multiErr) Error() string   { return "multi" }
+func (m multiErr) Unwrap() []error { return m }
+
 // TestOnlyProbesErrored verifies the exit-code precedence: a scan whose only
 // failure is errored probes maps to the distinct code, but an operational error
 // (e.g. a failed cleanup hook) joined alongside it must take precedence (exit 1).
 func TestOnlyProbesErrored(t *testing.T) {
 	cleanupErr := errors.New("cleanup hook failed")
+	wrapped := fmt.Errorf("evaluation failed: %w", errProbesErrored)
 
 	tests := []struct {
 		name string
@@ -187,6 +201,22 @@ func TestOnlyProbesErrored(t *testing.T) {
 			errors.Join(fmt.Errorf("evaluation failed: %w", errProbesErrored), cleanupErr), false,
 		},
 		{"operational error only", errors.Join(nil, cleanupErr), false},
+
+		// runScanResolved returns errors.Join(err, after()); a nil after() still
+		// nests err one level, which used to hide a join inside it.
+		{"sentinel joined with nil", errors.Join(wrapped, nil), true},
+		{"operational error joined with nil", errors.Join(cleanupErr, nil), false},
+		{"nested join of sentinel and operational error, joined with nil", errors.Join(errors.Join(wrapped, cleanupErr), nil), false},
+		{"nested join of sentinel and operational error, joined with another error", errors.Join(errors.Join(wrapped, cleanupErr), errors.New("after")), false},
+		{"nested join of sentinel and operational error, wrapped with %w", fmt.Errorf("run: %w", errors.Join(wrapped, cleanupErr)), false},
+		{"two %w operands, sentinel and operational error", fmt.Errorf("%w; %w", errProbesErrored, cleanupErr), false},
+		{"two %w operands, both sentinel", fmt.Errorf("%w; %w", errProbesErrored, wrapped), true},
+		{"join of sentinel only", errors.Join(errProbesErrored), true},
+		{"join of sentinels", errors.Join(errProbesErrored, wrapped), true},
+		{"deeply nested joins of sentinel only", errors.Join(errors.Join(errors.Join(wrapped))), true},
+		{"leaf matching via Is method", isProbesErrored{}, true},
+		{"multi-error with nil member and sentinel", multiErr{nil, errProbesErrored}, true},
+		{"empty multi-error", multiErr{}, false},
 	}
 
 	for _, tt := range tests {
@@ -194,4 +224,57 @@ func TestOnlyProbesErrored(t *testing.T) {
 			assert.Equal(t, tt.want, onlyProbesErrored(tt.err))
 		})
 	}
+}
+
+// erroringEvaluator is the real table evaluator fed an errored attempt, so the
+// run yields the genuine errProbesErrored sentinel the CLI sees in production.
+type erroringEvaluator struct{ inner tableEvaluator }
+
+func (e *erroringEvaluator) Evaluate(ctx context.Context, attempts []*attempt.Attempt) error {
+	return e.inner.Evaluate(ctx, append(attempts, erroredAttempt()))
+}
+
+// TestRunScan_ErroredProbesWithReconFailure_ExitsAsRuntimeError is the
+// end-to-end regression for the exit-code precedence bug: runScanResolved wraps
+// the engine error as errors.Join(err, after()), and errors.Join(x, nil) nests x
+// one level, which hid a recon failure joined beside errProbesErrored. The run
+// must be classified as a runtime failure (exit 1), not errored probes (exit 3).
+func TestRunScan_ErroredProbesWithReconFailure_ExitsAsRuntimeError(t *testing.T) {
+	cfg := &scanConfig{
+		generatorName: "test.Repeat",
+		reconNames:    []string{reconFakeErr}, // constructs OK, fails during Run
+		probeNames:    []string{"test.Test"},
+		detectorNames: []string{"always.Pass"},
+		harnessName:   "probewise.Probewise",
+		outputFormat:  "table",
+	}
+
+	var err error
+	captureStdout(t, func() {
+		err = runScan(context.Background(), cfg, &erroringEvaluator{})
+	})
+
+	require.ErrorIs(t, err, errProbesErrored, "the errored attempt must still surface the sentinel")
+	assert.Contains(t, err.Error(), "reconnaissance completed with errors", "the recon failure must be in the same error")
+	assert.False(t, onlyProbesErrored(err), "a recon failure beside errored probes is a runtime error, not exit code 3")
+}
+
+// TestRunScan_ErroredProbesOnly_ExitsAsErroredProbes is the control: with no
+// other failure, the same run keeps the distinct errored-probes classification.
+func TestRunScan_ErroredProbesOnly_ExitsAsErroredProbes(t *testing.T) {
+	cfg := &scanConfig{
+		generatorName: "test.Repeat",
+		probeNames:    []string{"test.Test"},
+		detectorNames: []string{"always.Pass"},
+		harnessName:   "probewise.Probewise",
+		outputFormat:  "table",
+	}
+
+	var err error
+	captureStdout(t, func() {
+		err = runScan(context.Background(), cfg, &erroringEvaluator{})
+	})
+
+	require.ErrorIs(t, err, errProbesErrored)
+	assert.True(t, onlyProbesErrored(err), "errored probes alone must map to exit code 3")
 }
