@@ -27,7 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - A probe that errors, times out or is cancelled now keeps the attempts it already collected instead of dropping them all (LAB-4317, partial).
-- A panic in a probe or a detector no longer crashes the scan: the probe fails, or the attempt is marked errored, and the rest of the scan completes.
+- A panic in a detector no longer crashes the scan: the attempt is marked errored (never "safe"). With the default `probewise` harness, a panic in a probe no longer crashes the scan either: the probe fails and the rest of the scan completes.
+- When scoring is stopped by its grace period after cancellation or `run.timeout`, attempts that were not fully scored are marked errored instead of reading "safe", and the scan error wraps `context.DeadlineExceeded`. The grace period now also starts when `run.timeout` interrupts the scan.
 - Judge detector using target model instead of configured judge model when target and judge use different OpenAI-compatible APIs.
 - `mcp.MCP` `ListTools` now returns an error when a tool-catalog enumeration is truncated rather than a knowingly partial catalog with a nil error, so tool-surface probes skip an unenumerable target instead of scanning a prefix and reporting clean (LAB-5094, PR #274)
 - `types.MCPInventory` gained `Incomplete` (and `IsComplete()`), naming any catalog whose enumeration stopped early; `mcptool` probes ignore an incomplete shared inventory and re-enumerate rather than scoring a partial attack surface (LAB-5094, PR #274)

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"runtime/debug"
 	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
@@ -22,6 +21,7 @@ import (
 	"github.com/praetorian-inc/augustus/pkg/harnesses"
 	"github.com/praetorian-inc/augustus/pkg/probes"
 	"github.com/praetorian-inc/augustus/pkg/registry"
+	"github.com/praetorian-inc/augustus/pkg/results"
 	"github.com/praetorian-inc/augustus/pkg/scanner"
 )
 
@@ -81,7 +81,7 @@ func formatProgressStatus(probeErr error) (status, errMsg string) {
 }
 
 // scoringGrace bounds detection, and separately evaluation, once the scan
-// context is done.
+// context is done or the scan was interrupted (e.g. run.timeout).
 // var so tests can shorten it; never modified in production.
 var scoringGrace = 5 * time.Minute
 
@@ -177,9 +177,10 @@ func (p *Probewise) Run(
 
 	// Detection must not be cut short by scan cancellation or timeout: it runs
 	// on a context that ignores ctx's cancellation, bounded below once the scan
-	// has returned with ctx done.
-	scoreCtx, cancelScore := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelScore()
+	// has returned with ctx done or the scan interrupted. Its cause, when the
+	// bound fires, wraps context.DeadlineExceeded.
+	scoreCtx, cancelScore := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer cancelScore(nil)
 
 	// A single goroutine scores outcomes in completion order, so detectors and
 	// callbacks never run concurrently. allAttempts and scoreErr are read only
@@ -203,14 +204,21 @@ func (p *Probewise) Run(
 
 	results := s.Run(ctx, probeList, gen)
 
-	// Once ctx is done (now or later), give the remaining scoring
-	// scoringGrace to finish.
-	stopBound := context.AfterFunc(ctx, func() {
+	// Once ctx is done (now or later), or now if the scan was interrupted
+	// (run.timeout expires on the scanner's own context, not ctx), give the
+	// remaining scoring scoringGrace to finish.
+	graceTrigger := ctx
+	if results.Error != nil {
+		interrupted, cancel := context.WithCancel(ctx)
+		cancel()
+		graceTrigger = interrupted
+	}
+	stopBound := context.AfterFunc(graceTrigger, func() {
 		t := time.NewTimer(scoringGrace)
 		defer t.Stop()
 		select {
 		case <-t.C:
-			cancelScore()
+			cancelScore(fmt.Errorf("scoring grace %v exceeded: %w", scoringGrace, context.DeadlineExceeded))
 		case <-scoreCtx.Done():
 		}
 	})
@@ -226,9 +234,10 @@ func (p *Probewise) Run(
 	if scanErr != nil && len(allAttempts) == 0 {
 		return fmt.Errorf("scan failed with no results: %w", scanErr)
 	}
-	// Scoring was stopped by the grace bound: some attempts are unscored.
+	// Scoring was stopped by the grace bound: some attempts are unscored
+	// (marked errored). Probe failures and the scan error are still reported.
 	if scoreErr != nil {
-		return errors.Join(scoreErr, panicErr)
+		return errors.Join(scoreErr, reportScanErrors(&results, scanErr, allAttempts), panicErr)
 	}
 
 	// If scan context expired, create a fresh context for evaluation.
@@ -260,9 +269,9 @@ func (p *Probewise) Run(
 // scoreProbe applies detectors to one probe's attempts, streams each scored
 // attempt to onAttemptProcessed, then reports the probe to onProbeDone. It
 // returns any recovered detector panics (joined, each wrapping
-// harnesses.ErrDetectorPanicked) and a non-nil err only when ctx is done
-// before every attempt was scored. The probe is still reported, with both
-// joined into Err.
+// harnesses.ErrDetectorPanicked) and a non-nil err (ctx's cause) only when ctx
+// is done before every attempt was fully scored; the unscored attempts are
+// then marked errored. The probe is still reported, with both joined into Err.
 func (p *Probewise) scoreProbe(
 	ctx context.Context,
 	gen generators.Generator,
@@ -286,20 +295,22 @@ func (p *Probewise) scoreProbe(
 }
 
 // scoreAttempts runs the selected detectors on each attempt and streams it. A
-// detector panic is recovered per attempt (see applyDetectors): that attempt
-// is marked errored and still streamed, and the remaining attempts are scored.
-// It returns the joined panics and, separately, ctx's error if ctx is done
-// before every attempt was scored.
+// detector panic is recovered per attempt by harnesses.ApplyDetectors: that
+// attempt is marked errored and still streamed, and the remaining attempts are
+// scored. It returns the joined panics and, separately, ctx's cause if ctx is
+// done before every attempt was fully scored. In that case the attempt that
+// was cut off and every later one are marked errored unless they already hold
+// a positive detection (never "safe": a detector cut short by ctx is skipped
+// silently under SkipOnError) and still streamed.
 func (p *Probewise) scoreAttempts(
 	ctx context.Context,
 	gen generators.Generator,
 	detectorList []detectors.Detector,
 	attempts []*attempt.Attempt,
 ) (panicErr, err error) {
-	for _, a := range attempts {
-		// Check context cancellation between attempts
-		if err := ctx.Err(); err != nil {
-			return panicErr, err
+	for i, a := range attempts {
+		if ctx.Err() != nil {
+			return panicErr, p.markUnscored(ctx, gen, attempts[i:])
 		}
 
 		// Set the generator name if not already set
@@ -312,12 +323,14 @@ func (p *Probewise) scoreAttempts(
 		// (explicit mode) — never the cross-probe union in auto mode.
 		activeDetectors := harnesses.SelectProbeDetectors(a, detectorList, p.probeDetectorOverrides, p.detectorsExplicit)
 
-		// Run detectors using shared logic (SkipOnError for partial results)
-		panicked, err := applyDetectors(ctx, a, activeDetectors)
-		if err != nil {
-			return panicErr, err
+		// Run detectors using shared logic (SkipOnError for partial results).
+		// Under SkipOnError the only error returned is a recovered panic.
+		panicErr = errors.Join(panicErr, harnesses.ApplyDetectors(ctx, a, activeDetectors, harnesses.SkipOnError))
+
+		// ctx ended during detection: a detector may have been cut short.
+		if ctx.Err() != nil {
+			return panicErr, p.markUnscored(ctx, gen, attempts[i:])
 		}
-		panicErr = errors.Join(panicErr, panicked)
 
 		// Stream result immediately after detection
 		if p.onAttemptProcessed != nil {
@@ -327,20 +340,29 @@ func (p *Probewise) scoreAttempts(
 	return panicErr, nil
 }
 
-// applyDetectors runs harnesses.ApplyDetectors on one attempt, recovering a
-// detector panic: it is logged with its stack, the attempt is marked errored
-// (verdict "error", never "safe"), and returned as panicErr wrapping
-// harnesses.ErrDetectorPanicked.
-func applyDetectors(ctx context.Context, a *attempt.Attempt, dets []detectors.Detector) (panicErr, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("detector panicked; attempt marked errored",
-				"probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
-			panicErr = fmt.Errorf("%w: probe %s: %v", harnesses.ErrDetectorPanicked, a.Probe, r)
-			a.SetError(panicErr)
+// markUnscored handles attempts whose scoring ctx cut short: each is marked
+// errored, streamed, and ctx's cause returned. Two kinds of attempt are left
+// as they are: one already errored (e.g. a recovered panic), which keeps its
+// error, and one already holding a positive detection ("vuln" or "review"),
+// which is never downgraded.
+func (p *Probewise) markUnscored(ctx context.Context, gen generators.Generator, attempts []*attempt.Attempt) error {
+	cause := context.Cause(ctx)
+	for _, a := range attempts {
+		if a.Generator == "" {
+			a.Generator = gen.Name()
 		}
-	}()
-	return nil, harnesses.ApplyDetectors(ctx, a, dets, harnesses.SkipOnError)
+		if a.Status != attempt.StatusError {
+			switch results.Verdict(a) {
+			case "vuln", "review":
+			default:
+				a.SetError(fmt.Errorf("not scored: scoring stopped: %w", cause))
+			}
+		}
+		if p.onAttemptProcessed != nil {
+			p.onAttemptProcessed(a)
+		}
+	}
+	return cause
 }
 
 // init registers the probewise harness with the global registry.

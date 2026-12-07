@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
@@ -69,9 +70,10 @@ func SelectProbeDetectors(
 	return scoped
 }
 
-// ErrDetectorPanicked is wrapped by a harness's error when a detector panicked
-// while scoring an attempt. The panic was recovered: that attempt is marked
-// errored and the scan continued. Test with errors.Is.
+// ErrDetectorPanicked is wrapped by the error ApplyDetectors returns when a
+// detector panicked while scoring an attempt, and so by the error of any
+// harness that propagates it. The panic was recovered: that attempt is marked
+// errored (verdict "error", never "safe"). Test with errors.Is.
 var ErrDetectorPanicked = errors.New("detector panicked")
 
 // DetectorErrorBehavior defines how detector errors should be handled.
@@ -98,12 +100,25 @@ const (
 // Error handling is controlled by onError:
 // - SkipOnError: logs warnings and continues to next detector
 // - FailOnError: returns immediately on first detector error
+//
+// A detector panic is recovered under either behavior: it is logged with its
+// stack, the attempt is marked errored (never Complete), and the returned
+// error wraps ErrDetectorPanicked.
 func ApplyDetectors(
 	ctx context.Context,
 	a *attempt.Attempt,
 	detectorList []detectors.Detector,
 	onError DetectorErrorBehavior,
-) error {
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("detector panicked; attempt marked errored",
+				"probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("%w: probe %s: %v", ErrDetectorPanicked, a.Probe, r)
+			a.SetError(err)
+		}
+	}()
+
 	maxScore := 0.0
 	primaryDetector := ""
 	var primaryScores []float64

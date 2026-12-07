@@ -55,9 +55,10 @@
 //
 //   - An attempt that reached the harness with an error status is not an
 //     error from Scan; it is counted in ScanResult.Summary.Errored.
-//   - A probe that fails as a whole (its Probe call returns an error or
-//     panics, or it runs past run.probe_timeout) still contributes whatever
-//     partial attempts it produced, scored like any other. Scan reports it in
+//   - A probe that fails as a whole (its Probe call returns an error or, with
+//     the default probewise harness, panics, or it runs past
+//     run.probe_timeout) still contributes whatever partial attempts it
+//     produced, scored like any other. Scan reports it in
 //     the returned error ("N of M probes failed: ..."), which wraps each
 //     probe's error for errors.Is, and in ScanResult.Probes with Err set. All
 //     attempts are returned in a non-nil ScanResult; if no probe produced
@@ -65,9 +66,11 @@
 //     described above.
 //
 // A detector that panics while scoring an attempt is recovered: that attempt
-// is marked errored (verdict "error", counted in Summary.Errored), the
-// probe's ProbeResult.Err and Scan's returned error both wrap
-// harnesses.ErrDetectorPanicked, and the scan continues.
+// is marked errored (verdict "error", counted in Summary.Errored) and Scan's
+// returned error wraps harnesses.ErrDetectorPanicked. With the default
+// probewise harness the probe's ProbeResult.Err wraps it too and the scan
+// continues; the agentwise and batch harnesses instead return the first
+// detector error, panic included, without evaluating.
 //
 // A panic in ScanRequest.OnProbeDone is recovered; the scan continues and the
 // returned error wraps ErrCallbackPanicked.
