@@ -38,6 +38,16 @@ func (m *Metrics) RecordProbeResult(succeeded bool, totalAttempts, vulnAttempts 
 	}
 }
 
+// AddAttempts adds attempt counts without recording a probe completion. The
+// scanner uses it for attempts that RecordProbeResult does not count: a failed
+// probe's partial attempts, and those of a probe cut short by scan cancellation.
+func (m *Metrics) AddAttempts(totalAttempts, vulnAttempts int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.AttemptsTotal += totalAttempts
+	m.AttemptsVuln += vulnAttempts
+}
+
 // AddTokens adds n to the cumulative token counter under the internal lock.
 func (m *Metrics) AddTokens(n int64) {
 	m.mu.Lock()

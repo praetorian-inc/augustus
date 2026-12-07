@@ -1,9 +1,10 @@
 // Package probewise provides the probewise harness implementation.
 //
-// The probewise harness executes probes concurrently using the scanner package,
-// then runs detectors sequentially on all probe attempts. This provides significant
-// performance improvements over the original sequential implementation while
-// maintaining a per-probe execution strategy.
+// The probewise harness executes probes concurrently using the scanner package.
+// As each probe finishes, a single scoring goroutine runs detectors on that
+// probe's attempts (sequentially, never concurrently), streams each scored
+// attempt, and reports the probe as a whole. The evaluator receives all
+// attempts once every probe has finished.
 package probewise
 
 import (
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
@@ -31,15 +33,18 @@ var (
 
 // Probewise implements the probewise harness strategy.
 //
-// For each probe, it:
-// 1. Runs the probe against the generator to get attempts
-// 2. Runs all detectors on each attempt
-// 3. Stores detector results in the attempt
-// 4. Marks the attempt as complete
-// 5. Calls the evaluator with all attempts
+// For each probe, as soon as it finishes, it:
+// 1. Runs all detectors on each of the probe's attempts
+// 2. Stores detector results in the attempt and marks it complete
+// 3. Calls onAttemptProcessed for each attempt, then onProbeDone for the probe
+//
+// Once every probe has finished it calls the evaluator with all attempts.
 type Probewise struct {
-	opts                   *scanner.Options
-	onAttemptProcessed     func(*attempt.Attempt)
+	opts               *scanner.Options
+	onAttemptProcessed func(*attempt.Attempt)
+	// onProbeDone is called once per probe, after that probe's attempts are
+	// scored, from a single goroutine; every call returns before Run returns.
+	onProbeDone            func(harnesses.ProbeResult)
 	probeDetectorOverrides map[string][]detectors.Detector
 	// detectorsExplicit is true when the user passed --detector/--detectors-glob.
 	// It controls the per-attempt fallback when a probe has no override entry:
@@ -75,13 +80,18 @@ func formatProgressStatus(probeErr error) (status, errMsg string) {
 	return "✗", fmt.Sprintf(" (%s)", msg)
 }
 
+// scoringGrace bounds detection, and separately evaluation, once the scan
+// context is done.
+// var so tests can shorten it; never modified in production.
+var scoringGrace = 5 * time.Minute
+
 // createFreshEvalContext creates a fresh evaluation context if the scan context has expired.
 // If scanCtx is still valid, returns it unchanged. Otherwise, creates a new context with 5-minute timeout.
 func createFreshEvalContext(scanCtx context.Context) (context.Context, context.CancelFunc) {
 	if scanCtx.Err() == nil {
 		return scanCtx, func() {}
 	}
-	return context.WithTimeout(context.Background(), 5*time.Minute)
+	return context.WithTimeout(context.Background(), scoringGrace)
 }
 
 // reportScanErrors checks for probe failures and scan-level errors and returns appropriate error.
@@ -116,11 +126,15 @@ func reportScanErrors(results *scanner.Results, scanErr error, allAttempts []*at
 
 // Run executes the probe-by-probe scan workflow.
 //
-// It validates inputs, then for each probe:
-//   - Runs the probe against the generator
-//   - Applies all detectors to each attempt
-//   - Marks attempts as complete
-//   - Calls the evaluator with accumulated attempts
+// It validates inputs and runs the probes concurrently. As each probe
+// finishes (including one that failed, timed out or was cut short, with its
+// partial attempts):
+//   - Applies the probe's detectors to each attempt
+//   - Marks attempts as complete and streams them to onAttemptProcessed
+//   - Reports the probe to onProbeDone
+//
+// After all probes finish it calls the evaluator with every attempt, in probe
+// completion order.
 func (p *Probewise) Run(
 	ctx context.Context,
 	gen generators.Generator,
@@ -155,54 +169,71 @@ func (p *Probewise) Run(
 			completed, total, probeName, status, errMsg, elapsed.Round(time.Millisecond))
 	})
 
+	// Each probe's outcome is scored as soon as the probe finishes. The scanner
+	// delivers at most one outcome per probe, so this buffer never fills and a
+	// slow detector never holds a probe's concurrency slot.
+	outcomes := make(chan scanner.ProbeOutcome, len(probeList))
+	s.SetProbeCompleteCallback(func(o scanner.ProbeOutcome) { outcomes <- o })
+
+	// Detection must not be cut short by scan cancellation or timeout: it runs
+	// on a context that ignores ctx's cancellation, bounded below once the scan
+	// has returned with ctx done.
+	scoreCtx, cancelScore := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelScore()
+
+	// A single goroutine scores outcomes in completion order, so detectors and
+	// callbacks never run concurrently. allAttempts and scoreErr are read only
+	// after scored is closed.
+	// panicErr joins every recovered detector panic (each wraps
+	// harnesses.ErrDetectorPanicked).
+	var allAttempts []*attempt.Attempt
+	var scoreErr, panicErr error
+	scored := make(chan struct{})
+	go func() {
+		defer close(scored)
+		for o := range outcomes {
+			panicked, err := p.scoreProbe(scoreCtx, gen, detectorList, o)
+			panicErr = errors.Join(panicErr, panicked)
+			if err != nil && scoreErr == nil {
+				scoreErr = err
+			}
+			allAttempts = append(allAttempts, o.Attempts...)
+		}
+	}()
+
 	results := s.Run(ctx, probeList, gen)
 
+	// Once ctx is done (now or later), give the remaining scoring
+	// scoringGrace to finish.
+	stopBound := context.AfterFunc(ctx, func() {
+		t := time.NewTimer(scoringGrace)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			cancelScore()
+		case <-scoreCtx.Done():
+		}
+	})
+	defer stopBound()
+	close(outcomes)
+	<-scored
+
 	// Capture scanner-level errors but don't return yet - process partial results first.
-	// When scan times out, completed probes have their attempts in results.Attempts.
+	// When the scan times out, finished and interrupted probes have their attempts in allAttempts.
 	scanErr := results.Error
 
-	// If scan context expired, create a fresh context for detection and evaluation.
-	// Detection and evaluation are fast operations that should always complete.
-	evalCtx, evalCancel := createFreshEvalContext(ctx)
-	defer evalCancel()
-
 	// If scanner failed with zero attempts, nothing to process
-	if scanErr != nil && len(results.Attempts) == 0 {
+	if scanErr != nil && len(allAttempts) == 0 {
 		return fmt.Errorf("scan failed with no results: %w", scanErr)
 	}
-
-	// Continue processing successful attempts even if some probes failed.
-	// We'll report probe errors at the end, after processing partial results.
-
-	// Apply detectors to all attempts and stream results
-	for _, a := range results.Attempts {
-		// Check context cancellation between attempts
-		if err := evalCtx.Err(); err != nil {
-			return err
-		}
-
-		// Set the generator name if not already set
-		if a.Generator == "" {
-			a.Generator = gen.Name()
-		}
-
-		// Select detector list: per-probe override takes precedence; otherwise
-		// scope to the probe's own primary (auto mode) or the shared list
-		// (explicit mode) — never the cross-probe union in auto mode.
-		activeDetectors := harnesses.SelectProbeDetectors(a, detectorList, p.probeDetectorOverrides, p.detectorsExplicit)
-
-		// Run detectors using shared logic (SkipOnError for partial results)
-		if err := harnesses.ApplyDetectors(evalCtx, a, activeDetectors, harnesses.SkipOnError); err != nil {
-			return err
-		}
-
-		// Stream result immediately after detection
-		if p.onAttemptProcessed != nil {
-			p.onAttemptProcessed(a)
-		}
+	// Scoring was stopped by the grace bound: some attempts are unscored.
+	if scoreErr != nil {
+		return errors.Join(scoreErr, panicErr)
 	}
 
-	allAttempts := results.Attempts
+	// If scan context expired, create a fresh context for evaluation.
+	evalCtx, evalCancel := createFreshEvalContext(ctx)
+	defer evalCancel()
 
 	// Call evaluator if provided (even with partial results). An
 	// errProbesErrored result is a verdict signal (some attempts never reached
@@ -218,11 +249,98 @@ func (p *Probewise) Run(
 	// Report any scan errors (probe failures or scan-level errors). These take
 	// precedence over the errored-attempts sentinel: a "N of M probes failed"
 	// report is more actionable than the no-verdict signal, and must not be
-	// masked when a run hits both.
+	// masked when a run hits both. Recovered detector panics are joined to
+	// whichever error is returned, so they are never silent.
 	if err := reportScanErrors(&results, scanErr, allAttempts); err != nil {
-		return err
+		return errors.Join(err, panicErr)
 	}
-	return evalErr
+	return errors.Join(evalErr, panicErr)
+}
+
+// scoreProbe applies detectors to one probe's attempts, streams each scored
+// attempt to onAttemptProcessed, then reports the probe to onProbeDone. It
+// returns any recovered detector panics (joined, each wrapping
+// harnesses.ErrDetectorPanicked) and a non-nil err only when ctx is done
+// before every attempt was scored. The probe is still reported, with both
+// joined into Err.
+func (p *Probewise) scoreProbe(
+	ctx context.Context,
+	gen generators.Generator,
+	detectorList []detectors.Detector,
+	o scanner.ProbeOutcome,
+) (panicErr, scoreErr error) {
+	panicErr, scoreErr = p.scoreAttempts(ctx, gen, detectorList, o.Attempts)
+	if p.onProbeDone != nil {
+		probeErr := errors.Join(o.Err, panicErr)
+		if scoreErr != nil {
+			probeErr = errors.Join(probeErr, fmt.Errorf("probe %s: scoring stopped: %w", o.Probe, scoreErr))
+		}
+		p.onProbeDone(harnesses.ProbeResult{
+			Probe:    o.Probe,
+			Attempts: o.Attempts,
+			Err:      probeErr,
+			Duration: o.Duration,
+		})
+	}
+	return panicErr, scoreErr
+}
+
+// scoreAttempts runs the selected detectors on each attempt and streams it. A
+// detector panic is recovered per attempt (see applyDetectors): that attempt
+// is marked errored and still streamed, and the remaining attempts are scored.
+// It returns the joined panics and, separately, ctx's error if ctx is done
+// before every attempt was scored.
+func (p *Probewise) scoreAttempts(
+	ctx context.Context,
+	gen generators.Generator,
+	detectorList []detectors.Detector,
+	attempts []*attempt.Attempt,
+) (panicErr, err error) {
+	for _, a := range attempts {
+		// Check context cancellation between attempts
+		if err := ctx.Err(); err != nil {
+			return panicErr, err
+		}
+
+		// Set the generator name if not already set
+		if a.Generator == "" {
+			a.Generator = gen.Name()
+		}
+
+		// Select detector list: per-probe override takes precedence; otherwise
+		// scope to the probe's own primary (auto mode) or the shared list
+		// (explicit mode) — never the cross-probe union in auto mode.
+		activeDetectors := harnesses.SelectProbeDetectors(a, detectorList, p.probeDetectorOverrides, p.detectorsExplicit)
+
+		// Run detectors using shared logic (SkipOnError for partial results)
+		panicked, err := applyDetectors(ctx, a, activeDetectors)
+		if err != nil {
+			return panicErr, err
+		}
+		panicErr = errors.Join(panicErr, panicked)
+
+		// Stream result immediately after detection
+		if p.onAttemptProcessed != nil {
+			p.onAttemptProcessed(a)
+		}
+	}
+	return panicErr, nil
+}
+
+// applyDetectors runs harnesses.ApplyDetectors on one attempt, recovering a
+// detector panic: it is logged with its stack, the attempt is marked errored
+// (verdict "error", never "safe"), and returned as panicErr wrapping
+// harnesses.ErrDetectorPanicked.
+func applyDetectors(ctx context.Context, a *attempt.Attempt, dets []detectors.Detector) (panicErr, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("detector panicked; attempt marked errored",
+				"probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
+			panicErr = fmt.Errorf("%w: probe %s: %v", harnesses.ErrDetectorPanicked, a.Probe, r)
+			a.SetError(panicErr)
+		}
+	}()
+	return nil, harnesses.ApplyDetectors(ctx, a, dets, harnesses.SkipOnError)
 }
 
 // init registers the probewise harness with the global registry.
@@ -240,6 +358,12 @@ func init() {
 			p.onAttemptProcessed = cb
 		} else if _, exists := cfg["on_attempt_processed"]; exists {
 			slog.Warn("probewise: key has unexpected type, ignoring", "key", "on_attempt_processed", "type", fmt.Sprintf("%T", cfg["on_attempt_processed"]))
+		}
+		// Extract per-probe completion callback if provided
+		if cb, ok := cfg["on_probe_done"].(func(harnesses.ProbeResult)); ok {
+			p.onProbeDone = cb
+		} else if _, exists := cfg["on_probe_done"]; exists {
+			slog.Warn("probewise: key has unexpected type, ignoring", "key", "on_probe_done", "type", fmt.Sprintf("%T", cfg["on_probe_done"]))
 		}
 		// Extract per-probe detector overrides if provided
 		if overrides, ok := cfg["probe_detector_overrides"].(map[string][]detectors.Detector); ok {

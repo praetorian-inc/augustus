@@ -7,6 +7,7 @@ package harnesses
 
 import (
 	"context"
+	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
@@ -19,6 +20,21 @@ import (
 type Evaluator interface {
 	// Evaluate processes all attempts and returns aggregated results.
 	Evaluate(ctx context.Context, attempts []*attempt.Attempt) error
+}
+
+// ProbeResult is one probe's scored outcome, delivered by harnesses that
+// support the "on_probe_done" config key as soon as that probe finishes.
+type ProbeResult struct {
+	// Probe is the probe's name.
+	Probe string
+	// Attempts are the probe's attempts, already scored by its detectors. When
+	// Err is set they are whatever partial attempts the probe produced.
+	Attempts []*attempt.Attempt
+	// Err is non-nil when the probe failed as a whole (error, panic, per-probe
+	// timeout, or the scan being canceled or timing out while it ran).
+	Err error
+	// Duration is how long the probe ran, excluding scoring.
+	Duration time.Duration
 }
 
 // Harness orchestrates probe execution against generators with detection.
