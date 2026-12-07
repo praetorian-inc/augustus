@@ -152,6 +152,20 @@ func (r *graceRecorder) assertDeliveredOnceAndNeverFalselySafe(t *testing.T, wan
 	}
 }
 
+// assertEvaluatedAll checks that the evaluator ran after the cut-off with
+// exactly wantIDs, and that none of the attempts it received reads "safe"
+// unless a detector actually scored it.
+func assertEvaluatedAll(t *testing.T, eval *streamEvaluator, wantIDs []string) {
+	t.Helper()
+	require.NotNil(t, eval.attempts, "the evaluator must run even when scoring was cut off")
+	assert.ElementsMatch(t, wantIDs, streamIDs(eval.attempts))
+	for _, a := range eval.attempts {
+		if results.Verdict(a) == "safe" {
+			assert.NotEmpty(t, a.DetectorResults, "evaluated attempt %s is 'safe' but was never scored", a.ID)
+		}
+	}
+}
+
 func shortGrace(t *testing.T, d time.Duration) {
 	t.Helper()
 	old := scoringGrace
@@ -167,9 +181,9 @@ func runInBackground(h harnesses.Harness, ctx context.Context, probeList []probe
 
 // Real path (no harness swapping): when the scan context ends while detection
 // is slow, scoring is bounded by scoringGrace, every probe is still reported
-// exactly once, cut-off probes say so, and the evaluator is skipped. No
-// attempt that was never scored may read as "safe".
-func TestProbewise_ScoringGrace_StopsScoringReportsEveryProbeAndSkipsEvaluator(t *testing.T) {
+// exactly once, cut-off probes say so, and the evaluator still receives every
+// attempt. No attempt that was never scored may read as "safe".
+func TestProbewise_ScoringGrace_StopsScoringReportsEveryProbe(t *testing.T) {
 	shortGrace(t, 50*time.Millisecond)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -188,7 +202,6 @@ func TestProbewise_ScoringGrace_StopsScoringReportsEveryProbeAndSkipsEvaluator(t
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded, "grace expiry wraps DeadlineExceeded")
 	assert.Contains(t, err.Error(), "scoring grace")
-	assert.Nil(t, eval.attempts, "evaluator must not run when scoring was stopped")
 	assert.Less(t, elapsed, 3*time.Second, "scoring must be bounded by the grace period, not the detector's 9 x 200ms")
 	assert.Less(t, int(det.calls.Load()), 9, "detection must stop before scoring every attempt")
 
@@ -207,10 +220,14 @@ func TestProbewise_ScoringGrace_StopsScoringReportsEveryProbeAndSkipsEvaluator(t
 		}
 	}
 	rec.assertDeliveredOnceAndNeverFalselySafe(t, wantIDs)
+	assertEvaluatedAll(t, eval, wantIDs)
+	for _, a := range eval.attempts {
+		assert.Equal(t, "error", results.Verdict(a), "evaluator must see unscored attempt %s as errored", a.ID)
+	}
 }
 
 // A single-attempt probe cut off mid-detection is reported as cut off, its
-// attempt is errored (not "safe"), and the evaluator never sees it.
+// attempt is errored (not "safe"), and the evaluator still receives it.
 func TestProbewise_ScoringGrace_SingleAttemptCutOffMidDetection(t *testing.T) {
 	shortGrace(t, 50*time.Millisecond)
 
@@ -224,7 +241,8 @@ func TestProbewise_ScoringGrace_SingleAttemptCutOffMidDetection(t *testing.T) {
 	err := recv(t, runInBackground(h, ctx, []probes.Prober{completedProbe("solo", 1)}, []detectors.Detector{det}, eval), "Run to return")
 
 	require.Error(t, err)
-	assert.Nil(t, eval.attempts, "Evaluate must not be called")
+	assertEvaluatedAll(t, eval, []string{"solo-0"})
+	assert.Equal(t, "error", results.Verdict(eval.attempts[0]))
 	require.Len(t, rec.probes["solo"], 1)
 	pr := rec.probes["solo"][0]
 	require.Error(t, pr.Err)
@@ -274,7 +292,7 @@ func TestProbewise_ScoringGrace_KeepsPositiveDetection(t *testing.T) {
 			err := recv(t, runInBackground(h, ctx, []probes.Prober{completedProbe("p1", 2)}, tt.build(cancel), eval), "Run to return")
 
 			require.Error(t, err)
-			assert.Nil(t, eval.attempts)
+			assertEvaluatedAll(t, eval, []string{"p1-0", "p1-1"})
 			byID := rec.streamedByID()
 			require.Contains(t, byID, "p1-0")
 			require.Contains(t, byID, "p1-1")
@@ -283,6 +301,13 @@ func TestProbewise_ScoringGrace_KeepsPositiveDetection(t *testing.T) {
 			assert.Equal(t, "error", results.Verdict(byID["p1-1"]), "unreached attempt is errored")
 			assert.Contains(t, byID["p1-1"].Error, "not scored")
 			rec.assertDeliveredOnceAndNeverFalselySafe(t, []string{"p1-0", "p1-1"})
+
+			evalByID := map[string]*attempt.Attempt{}
+			for _, a := range eval.attempts {
+				evalByID[a.ID] = a
+			}
+			assert.Equal(t, "vuln", results.Verdict(evalByID["p1-0"]), "the evaluator must see the vuln verdict")
+			assert.Equal(t, "error", results.Verdict(evalByID["p1-1"]), "the evaluator must see the unreached attempt as errored")
 		})
 	}
 }
@@ -321,9 +346,10 @@ func TestProbewise_ScoringGrace_RunTimeoutWithLiveCallerContext(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "scoring grace")
 	assert.Contains(t, err.Error(), "scan interrupted", "the scan-interrupted error must survive")
-	assert.Nil(t, eval.attempts)
 
-	rec.assertDeliveredOnceAndNeverFalselySafe(t, []string{"fast-0", "fast-1", "stuck-0", "stuck-1"})
+	wantIDs := []string{"fast-0", "fast-1", "stuck-0", "stuck-1"}
+	assertEvaluatedAll(t, eval, wantIDs)
+	rec.assertDeliveredOnceAndNeverFalselySafe(t, wantIDs)
 	for id, a := range rec.streamedByID() {
 		assert.Equal(t, "error", results.Verdict(a), "attempt %s was never scored", id)
 	}

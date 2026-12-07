@@ -190,6 +190,9 @@ func (s *Scanner) Run(ctx context.Context, probes []Prober, gen Generator) Resul
 			switch {
 			case panicked:
 				outcome.Err = err
+			case errors.Is(probeCtx.Err(), context.Canceled):
+				outcome.Err = fmt.Errorf("probe %s canceled: %w", probe.Name(), probeCtx.Err())
+				progressErr = outcome.Err
 			case probeCtx.Err() != nil:
 				outcome.Err = fmt.Errorf("probe %s timeout: %w", probe.Name(), probeCtx.Err())
 				progressErr = outcome.Err
