@@ -191,11 +191,17 @@ type ScanRequest struct {
 	//     ErrCallbackPanicked (joined with any scan error).
 	//
 	// A slow callback delays scoring of later probes but not probe execution.
+	//
+	// The value passed to the callback is its own: it shares no memory with
+	// ScanResult (Probes, Attempts, Summary), so the callback may keep or
+	// modify it without affecting the result Scan returns.
 	OnProbeDone func(ProbeResult)
 }
 
 // ProbeResult is one probe's outcome, delivered to ScanRequest.OnProbeDone and
-// listed in ScanResult.Probes.
+// listed in ScanResult.Probes. The value delivered to OnProbeDone is a
+// separate copy from the one in ScanResult.Probes: modifying or keeping it
+// does not affect ScanResult.
 type ProbeResult struct {
 	// Probe is the probe's name.
 	Probe string
@@ -419,20 +425,29 @@ type probeDelivery struct {
 }
 
 func (d *probeDelivery) deliver(hr harnesses.ProbeResult) {
-	pr := ProbeResult{
-		Probe:    hr.Probe,
-		Attempts: results.ToAttemptResults(hr.Attempts),
-		Err:      hr.Err,
-		Duration: hr.Duration,
-	}
+	pr := toProbeResult(hr)
 	d.probes = append(d.probes, pr)
 	if d.callback == nil {
 		return
 	}
+	// The callback gets its own conversion, sharing no memory with the stored
+	// result, so whatever it does with its value cannot change ScanResult.
+	pr = toProbeResult(hr)
 	defer func() {
 		if r := recover(); r != nil {
 			d.panicErr = errors.Join(d.panicErr, fmt.Errorf("%w: probe %s: %v", ErrCallbackPanicked, pr.Probe, r))
 		}
 	}()
 	d.callback(pr)
+}
+
+// toProbeResult converts a harness probe result. Each call returns a value
+// that shares no memory with any other.
+func toProbeResult(hr harnesses.ProbeResult) ProbeResult {
+	return ProbeResult{
+		Probe:    hr.Probe,
+		Attempts: results.ToAttemptResults(hr.Attempts),
+		Err:      hr.Err,
+		Duration: hr.Duration,
+	}
 }
