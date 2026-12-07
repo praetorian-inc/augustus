@@ -441,3 +441,29 @@ func TestApplyDetectors_PanicWithoutEarlierFindingIsErrorVerdict(t *testing.T) {
 		})
 	}
 }
+
+// A panic must not overwrite the error an attempt already carries (for example
+// a generator failure): the original cause stays visible, while the returned
+// error still reports the panic.
+func TestApplyDetectors_PanicKeepsExistingAttemptError(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.SetError(errors.New("generator exploded"))
+
+			var err error
+			require.NotPanics(t, func() {
+				err = ApplyDetectors(context.Background(), a, []detectors.Detector{&panicDetector{name: "bad.Detector"}}, mode)
+			})
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "generator exploded", a.Error, "the existing error must not be overwritten")
+			assert.Equal(t, attempt.StatusError, a.Status)
+			assert.Equal(t, "error", results.Verdict(a))
+		})
+	}
+}

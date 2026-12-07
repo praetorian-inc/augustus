@@ -107,7 +107,8 @@ const (
 // and names the detector. The attempt is marked errored (never Complete)
 // unless the results recorded before the panic already give it a "vuln" or
 // "review" verdict: that verdict is kept (the attempt is completed as if the
-// panicking detector had not run), so a panic never downgrades a finding.
+// panicking detector had not run), so a panic never downgrades a finding. An
+// attempt already in StatusError keeps its existing error.
 func ApplyDetectors(
 	ctx context.Context,
 	a *attempt.Attempt,
@@ -132,6 +133,11 @@ func ApplyDetectors(
 				"detector", running, "probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
 			selectPrimary(a, primaryDetector, primaryScores, firstDetector, firstScores)
 			a.Complete()
+			return
+		}
+		if a.Status == attempt.StatusError {
+			slog.Error("detector panicked; attempt keeps its existing error",
+				"detector", running, "probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
 			return
 		}
 		slog.Error("detector panicked; attempt marked errored",
