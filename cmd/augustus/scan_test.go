@@ -1076,3 +1076,82 @@ func TestTableEvaluator_FourWayVerdict(t *testing.T) {
 		}
 	}
 }
+
+// TestScanCommand_SetupSucceeded_CleanupRunsOnLaterFailure: once --setup has
+// provisioned something, cleanup must run even when the scan fails before the
+// harness starts, otherwise the setup leaks.
+func TestScanCommand_SetupSucceeded_CleanupRunsOnLaterFailure(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(cfg *scanConfig)
+		wantErr string
+	}{
+		{
+			name:    "generator creation fails inside the engine (setup produced no variables)",
+			mutate:  func(cfg *scanConfig) { cfg.generatorName = "nonexistent.Generator" },
+			wantErr: "failed to create generator",
+		},
+		{
+			name: "generator creation fails in the CLI hook layer (setup variables, prepare hook)",
+			mutate: func(cfg *scanConfig) {
+				cfg.generatorName = "nonexistent.Generator"
+				cfg.setup = `echo "TOKEN=abc"`
+				cfg.prepare = "true"
+			},
+			wantErr: "failed to create generator",
+		},
+		{
+			name:    "probe creation fails after the generator was created",
+			mutate:  func(cfg *scanConfig) { cfg.probeNames = []string{"nonexistent.Probe"} },
+			wantErr: "nonexistent.Probe",
+		},
+		{
+			name:    "buff creation fails after the generator was created",
+			mutate:  func(cfg *scanConfig) { cfg.buffNames = []string{"nonexistent.Buff"} },
+			wantErr: "nonexistent.Buff",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			markerFile := filepath.Join(t.TempDir(), "cleanup_ran")
+			cfg := &scanConfig{
+				generatorName: "test.Repeat",
+				probeNames:    []string{"test.Test"},
+				detectorNames: []string{"always.Pass"},
+				harnessName:   "probewise.Probewise",
+				outputFormat:  "table",
+				setup:         `echo "SETUP=1"`,
+				cleanup:       fmt.Sprintf("touch %s", markerFile),
+			}
+			tt.mutate(cfg)
+
+			err := runScan(context.Background(), cfg, &mockEvaluator{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+
+			_, statErr := os.Stat(markerFile)
+			assert.NoError(t, statErr, "cleanup must run to tear down the successful setup")
+		})
+	}
+}
+
+// TestScanCommand_CleanupRunsWhenScanFailsAfterGeneratorCreated: with cleanup
+// configured but no setup, cleanup still runs once the scan got past generator
+// creation, even though the scan itself then fails.
+func TestScanCommand_CleanupRunsWhenScanFailsAfterGeneratorCreated(t *testing.T) {
+	markerFile := filepath.Join(t.TempDir(), "cleanup_ran")
+	cfg := &scanConfig{
+		generatorName: "test.Repeat",
+		probeNames:    []string{"nonexistent.Probe"},
+		detectorNames: []string{"always.Pass"},
+		harnessName:   "probewise.Probewise",
+		outputFormat:  "table",
+		cleanup:       fmt.Sprintf("touch %s", markerFile),
+	}
+
+	err := runScan(context.Background(), cfg, &mockEvaluator{})
+	require.Error(t, err)
+
+	_, statErr := os.Stat(markerFile)
+	assert.NoError(t, statErr, "cleanup must run when the scan fails after generator creation")
+}

@@ -2,11 +2,15 @@
 //
 // It is the supported entry point for embedding Augustus: describe the target
 // and what to run in a ScanRequest, call Scan, and read the ScanResult. The
-// package runs the same scan engine as the augustus CLI (hooks, generator,
-// recon, probes, detectors, buffs, harness), so a scan behaves the same whether
-// it is started from the command line or from Go. Importing this package
-// registers every built-in probe, detector, buff, generator, harness and recon
-// module.
+// package runs the same scan engine as the augustus CLI (generator, recon,
+// probes, detectors, buffs, harness), so a scan behaves the same whether it is
+// started from the command line or from Go. Importing this package registers
+// every built-in probe, detector, buff, generator, harness and recon module.
+//
+// Runtime hooks are never run: the scan engine has no hook support (hooks are
+// an augustus CLI feature), so setup, prepare and cleanup shell commands in
+// ScanRequest.Config.Hooks are ignored and a Config cannot make Scan execute
+// shell commands.
 //
 // A minimal scan:
 //
@@ -23,15 +27,20 @@
 //
 // # Errors
 //
-// Invalid requests are rejected before anything runs and return a nil
-// *ScanResult. Those errors wrap one of the exported sentinels (ErrNoTarget,
-// ErrNoProbes, ErrReconOnlyWithProbes, ErrReconOnlyWithoutRecon,
-// ErrUnknownComponent), so callers can branch with errors.Is.
+// Scan's results follow this contract:
 //
-// Once a scan has started, Scan returns a non-nil *ScanResult whenever anything
-// was produced, even if it also returns an error (for example a failed recon
-// module or cleanup hook). Probes that errored against the target are not an
-// error from Scan; they are counted in ScanResult.Summary.Errored.
+//   - Invalid request: nothing runs; the *ScanResult is nil and the error wraps
+//     one of the exported sentinels ErrNoTarget, ErrUnknownGenerator,
+//     ErrNoProbes, ErrReconOnlyWithProbes, ErrReconOnlyWithoutRecon,
+//     ErrUnknownComponent or ErrInvalidConfig, so callers can branch with
+//     errors.Is.
+//   - Scan failed and produced nothing (no scored attempts and no recon
+//     observations): the *ScanResult is nil and the error is non-nil.
+//   - Otherwise: the *ScanResult is non-nil, possibly together with a non-nil
+//     error (for example a failed recon module). Use the result either way.
+//
+// Probes that errored against the target are not an error from Scan; they are
+// counted in ScanResult.Summary.Errored.
 //
 // # Known limitations
 //
@@ -45,7 +54,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 
 	"github.com/praetorian-inc/augustus/internal/scanrun"
@@ -78,21 +86,22 @@ var (
 	// ErrUnknownComponent means a probe, detector, buff or recon name (or glob)
 	// matched nothing registered.
 	ErrUnknownComponent = errors.New("unknown component")
+	// ErrInvalidConfig means ScanRequest.Config failed config.Validate.
+	ErrInvalidConfig = errors.New("invalid config")
 )
 
 // Target is the system under test.
 type Target struct {
 	// Generator is a registered generator name, e.g. "rest.Rest". It selects
 	// the generator's settings in ScanRequest.Config.Generators and is used as
-	// a label (hooks, probe inheritance) when Prebuilt is set.
+	// a label (probe inheritance) when Prebuilt is set.
 	Generator string
 	// Config holds generator settings. Keys are layered over
 	// ScanRequest.Config.Generators[Generator]; values keep their Go types.
 	// The map is not modified.
 	Config map[string]any
 	// Prebuilt, when non-nil, is used as the generator as-is instead of
-	// creating one from Generator and Config. A setup hook cannot be combined
-	// with Prebuilt, because its variables are injected into generator config.
+	// creating one from Generator and Config.
 	Prebuilt generators.Generator
 }
 
@@ -111,8 +120,10 @@ type ScanRequest struct {
 	// Buffs are buff names or globs. Empty means Config.Buffs.Names, if any.
 	Buffs []string
 	// Config is optional and has the same shape as the YAML config file:
-	// per-component settings, run limits (concurrency, timeouts, retries) and
-	// hooks. It is not modified.
+	// per-component settings and run limits (concurrency, timeouts, retries).
+	// It is validated before the scan and not modified. Its Hooks section is
+	// ignored: the scan engine has no hook support, so Scan never runs setup,
+	// prepare or cleanup hooks.
 	Config *config.Config
 	// ReconOnly runs recon and stops. Probes must be empty and Recon non-empty.
 	ReconOnly bool
@@ -141,7 +152,7 @@ func Scan(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 	outcome, runErr := scanrun.Run(ctx, opts)
 
 	collected := eval.attempts()
-	if runErr != nil && outcome == nil && len(collected) == 0 {
+	if runErr != nil && len(collected) == 0 && (outcome == nil || len(outcome.Observations) == 0) {
 		return nil, runErr
 	}
 	res := &ScanResult{
@@ -160,8 +171,16 @@ func buildOptions(req ScanRequest) (scanrun.Options, error) {
 		return scanrun.Options{}, err
 	}
 
-	if req.Target.Prebuilt == nil && !slices.Contains(generators.List(), req.Target.Generator) {
-		return scanrun.Options{}, fmt.Errorf("%w: %q is not registered", ErrUnknownGenerator, req.Target.Generator)
+	if req.Config != nil {
+		if err := req.Config.Validate(); err != nil {
+			return scanrun.Options{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	}
+
+	if req.Target.Prebuilt == nil {
+		if _, ok := generators.Get(req.Target.Generator); !ok {
+			return scanrun.Options{}, fmt.Errorf("%w: %q is not registered", ErrUnknownGenerator, req.Target.Generator)
+		}
 	}
 
 	probeNames, err := expand("probe", req.Probes, probes.List())
@@ -250,14 +269,10 @@ func expand(kind string, patterns, available []string) ([]string, error) {
 // checkRecon requires every recon name to be registered exactly (no globs) and
 // drops duplicates.
 func checkRecon(names []string) ([]string, error) {
-	registered := make(map[string]bool)
-	for _, n := range recon.List() {
-		registered[n] = true
-	}
 	var out []string
 	seen := make(map[string]bool)
 	for _, n := range names {
-		if !registered[n] {
+		if _, ok := recon.Get(n); !ok {
 			return nil, fmt.Errorf("%w: recon module %q is not registered", ErrUnknownComponent, n)
 		}
 		if !seen[n] {

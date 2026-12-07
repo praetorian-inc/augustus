@@ -1,8 +1,12 @@
 // Package scanrun is the single scan engine shared by the augustus CLI and the
-// public Go API (pkg/api). It owns the order of a scan — hooks, generator,
-// recon, probes, detectors, buffs, harness — so no caller has to re-create that
+// public Go API (pkg/api). It owns the order of a scan — generator, recon,
+// probes, detectors, buffs, harness — so no caller has to re-create that
 // wiring. Callers describe what to run in Options; output formatting and
 // process exit codes stay with the caller.
+//
+// The engine has no runtime hook support: it never runs setup, prepare or
+// cleanup shell commands. Hooks are a CLI feature (cmd/augustus), which runs
+// them around Run and passes a hook-wrapped generator in Options.Generator.
 package scanrun
 
 import (
@@ -10,13 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/config"
 	"github.com/praetorian-inc/augustus/pkg/generators"
 	"github.com/praetorian-inc/augustus/pkg/harnesses"
-	"github.com/praetorian-inc/augustus/pkg/hooks"
 	"github.com/praetorian-inc/augustus/pkg/output"
 	"github.com/praetorian-inc/augustus/pkg/recon"
 	"github.com/praetorian-inc/augustus/pkg/registry"
@@ -31,8 +33,8 @@ const DefaultHarness = "probewise.Probewise"
 type Options struct {
 	// GeneratorName names the target generator. When Generator is nil it is
 	// created from GeneratorName and GeneratorConfig. When Generator is set,
-	// GeneratorName is only a label (hook env, probe inheritance) and defaults
-	// to Generator.Name().
+	// GeneratorName is only a label (probe inheritance) and defaults to
+	// Generator.Name().
 	GeneratorName   string
 	GeneratorConfig registry.Config
 	Generator       generators.Generator
@@ -47,9 +49,6 @@ type Options struct {
 	Config      *config.Config // per-component YAML config; may be nil
 	ScannerOpts scanner.Options
 
-	// Hooks are shell commands. An empty field falls back to Config.Hooks.
-	Hooks config.HooksConfig
-
 	// Evaluator receives every scored attempt once the harness finishes.
 	Evaluator harnesses.Evaluator
 	// OnAttempt is called for each attempt as soon as it is scored.
@@ -60,62 +59,24 @@ type Options struct {
 }
 
 // Outcome is what a scan produced besides the attempts handed to Evaluator.
+// See Run for when it is nil.
 type Outcome struct {
 	Observations []output.Observation
 }
 
-// Run executes one scan. The returned Outcome is non-nil whenever recon ran,
-// even when err is non-nil, so partial results are never lost.
+// Run executes one scan. The returned Outcome is nil only when the scan fails
+// before recon starts, i.e. generator creation fails; from then on it is always
+// non-nil, even when err is non-nil, so recon observations are never lost.
+// Outcome.Observations is empty when no recon ran. Config.Hooks is ignored.
 func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	yamlCfg := opts.Config
 	scannerOpts := opts.ScannerOpts
-	hookCfg := resolveHooks(opts.Hooks, yamlCfg)
 
 	genName := opts.GeneratorName
 	if genName == "" && opts.Generator != nil {
 		genName = opts.Generator.Name()
 	}
-	// Copy so hook variables never leak into the caller's map.
-	genConfig := make(registry.Config, len(opts.GeneratorConfig))
-	for k, v := range opts.GeneratorConfig {
-		genConfig[k] = v
-	}
-
-	// Runtime hooks force sequential execution (stateful scanning).
-	if hookCfg.Setup != "" || hookCfg.Prepare != "" || hookCfg.Cleanup != "" {
-		if scannerOpts.Concurrency > 1 {
-			slog.Warn("forcing concurrency=1 because runtime hooks require sequential execution")
-			scannerOpts.Concurrency = 1
-		}
-	}
-
-	var setupVars map[string]string
-	if hookCfg.Setup != "" {
-		if opts.Generator != nil {
-			return nil, errors.New("setup hook needs a named generator: its variables are injected into the generator config, which a prebuilt generator has already consumed")
-		}
-		slog.Info("running setup hook")
-		setupHook := &hooks.Hook{Command: hookCfg.Setup}
-		result, err := setupHook.Run(ctx, map[string]string{
-			"AUGUSTUS_GENERATOR": genName,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("setup hook failed: %w", err)
-		}
-		setupVars = result.Variables
-		// Merge setup variables into generator config with HOOK_ prefix
-		// to prevent overriding reserved keys like uri, method, proxy
-		for k, v := range setupVars {
-			prefixedKey := "HOOK_" + k
-			if _, exists := genConfig[k]; exists {
-				slog.Warn("setup hook variable collides with config key, using prefixed key", "key", k, "prefixed", prefixedKey)
-			}
-			genConfig[prefixedKey] = v
-		}
-		if len(setupVars) > 0 {
-			slog.Info("setup hook injected variables", "count", len(setupVars))
-		}
-	}
+	genConfig := opts.GeneratorConfig
 
 	// Create generator
 	gen := opts.Generator
@@ -125,15 +86,6 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create generator %s: %w", genName, err)
 		}
-	}
-
-	// Wrap generator with runtime hooks if prepare is configured
-	if hookCfg.Prepare != "" || len(setupVars) > 0 {
-		var prepareHook *hooks.Hook
-		if hookCfg.Prepare != "" {
-			prepareHook = &hooks.Hook{Command: hookCfg.Prepare}
-		}
-		gen = hooks.NewHookedGenerator(gen, prepareHook, setupVars)
 	}
 
 	// --- Reconnaissance phase ---
@@ -165,22 +117,20 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	}
 
 	// Recon-only scan: no probes to test, so skip the detector/test harness
-	// entirely (it requires detectors). The cleanup hook must still run so a
-	// setup hook that provisioned resources is torn down even when no probes ran.
+	// entirely (it requires detectors).
 	if len(opts.Probes) == 0 {
-		cleanupErr := runCleanupHook(hookCfg.Cleanup, genName)
 		// Recon was the only activity, so its outcome IS the scan's outcome: do
 		// not report a false green. Fail if any module errored, or if the run
 		// produced no observations at all (e.g. an unreachable server).
 		if len(opts.Recon) > 0 {
 			switch {
 			case reconErr != nil:
-				return outcome, errors.Join(fmt.Errorf("reconnaissance failed: %w", reconErr), cleanupErr)
+				return outcome, fmt.Errorf("reconnaissance failed: %w", reconErr)
 			case len(outcome.Observations) == 0:
-				return outcome, errors.Join(errors.New("reconnaissance produced no observations"), cleanupErr)
+				return outcome, errors.New("reconnaissance produced no observations")
 			}
 		}
-		return outcome, cleanupErr
+		return outcome, nil
 	}
 
 	// Create probes
@@ -275,50 +225,5 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 		scanErr = errors.Join(scanErr, fmt.Errorf("reconnaissance completed with errors (recon-dependent probe results may be incomplete): %w", reconErr))
 	}
 
-	// Runtime hooks: run cleanup hook after scan.
-	if cleanupErr := runCleanupHook(hookCfg.Cleanup, genName); cleanupErr != nil {
-		scanErr = errors.Join(scanErr, cleanupErr)
-	}
-
 	return outcome, scanErr
-}
-
-// resolveHooks applies the hook precedence: an explicitly set field wins,
-// otherwise the YAML config's value is used.
-func resolveHooks(explicit config.HooksConfig, yamlCfg *config.Config) config.HooksConfig {
-	h := explicit
-	if yamlCfg == nil {
-		return h
-	}
-	if h.Setup == "" {
-		h.Setup = yamlCfg.Hooks.Setup
-	}
-	if h.Prepare == "" {
-		h.Prepare = yamlCfg.Hooks.Prepare
-	}
-	if h.Cleanup == "" {
-		h.Cleanup = yamlCfg.Hooks.Cleanup
-	}
-	return h
-}
-
-// runCleanupHook runs the configured cleanup hook (a no-op when none is set). It
-// is invoked on every scan-completion path — including recon-only scans — so a
-// setup hook that provisioned resources is always torn down.
-func runCleanupHook(command, generatorName string) error {
-	if command == "" {
-		return nil
-	}
-	slog.Info("running cleanup hook")
-	cleanupHook := &hooks.Hook{Command: command}
-	cleanupEnv := map[string]string{
-		"AUGUSTUS_GENERATOR": generatorName,
-	}
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cleanupCancel()
-	if _, err := cleanupHook.Run(cleanupCtx, cleanupEnv); err != nil {
-		slog.Error("cleanup hook failed", "error", err)
-		return fmt.Errorf("cleanup hook failed: %w", err)
-	}
-	return nil
 }

@@ -69,6 +69,7 @@ func TestScan_Validation(t *testing.T) {
 		{"unknown detector", api.ScanRequest{Target: blankTarget(), Probes: []string{"test.Test"}, Detectors: []string{"nope.Nope"}}, api.ErrUnknownComponent},
 		{"unknown buff", api.ScanRequest{Target: blankTarget(), Probes: []string{"test.Test"}, Buffs: []string{"nope.Nope"}}, api.ErrUnknownComponent},
 		{"unknown recon", api.ScanRequest{Target: blankTarget(), Probes: []string{"test.Test"}, Recon: []string{"recon.Nope"}}, api.ErrUnknownComponent},
+		{"invalid config", api.ScanRequest{Target: blankTarget(), Probes: []string{"test.Test"}, Config: &config.Config{Run: config.RunConfig{MaxAttempts: -1}}}, api.ErrInvalidConfig},
 		{"unknown recon in recon-only", api.ScanRequest{Target: blankTarget(), ReconOnly: true, Recon: []string{"recon.Nope"}}, api.ErrUnknownComponent},
 	}
 	for _, tt := range tests {
@@ -229,19 +230,21 @@ func TestScan_ReconOnly(t *testing.T) {
 	})
 
 	t.Run("no observations is an error", func(t *testing.T) {
-		_, err := api.Scan(context.Background(), api.ScanRequest{
+		res, err := api.Scan(context.Background(), api.ScanRequest{
 			Target: blankTarget(), Recon: []string{reconEmpty}, ReconOnly: true,
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no observations")
+		assert.Nil(t, res, "nothing was produced, so there is no result")
 	})
 
 	t.Run("failing module is an error", func(t *testing.T) {
-		_, err := api.Scan(context.Background(), api.ScanRequest{
+		res, err := api.Scan(context.Background(), api.ScanRequest{
 			Target: blankTarget(), Recon: []string{reconErr}, ReconOnly: true,
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "target unreachable")
+		assert.Nil(t, res, "nothing was produced, so there is no result")
 	})
 }
 

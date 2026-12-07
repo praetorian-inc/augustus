@@ -285,16 +285,17 @@ func runScan(ctx context.Context, cfg *scanConfig, eval harnesses.Evaluator) err
 	return runScanResolved(ctx, cfg, yamlCfg, resolved, eval, nil)
 }
 
-// runScanResolved executes the scan with resolved configuration. It is a thin
-// adapter that maps CLI settings onto scanrun.Options; the scan itself lives in
-// internal/scanrun, which pkg/api shares, so the CLI and the Go API cannot drift.
+// runScanResolved executes the scan with resolved configuration. It maps CLI
+// settings onto scanrun.Options; the scan itself lives in internal/scanrun,
+// which pkg/api shares, so the CLI and the Go API cannot drift. Runtime hooks
+// are CLI-only (see hooks.go) and run around the engine, which has none.
 func runScanResolved(ctx context.Context, cfg *scanConfig, yamlCfg *config.Config, resolved *config.ResolvedConfig, eval harnesses.Evaluator, onAttemptProcessed func(*attempt.Attempt)) error {
 	probeNames := cfg.probeNames
 	if cfg.allProbes {
 		probeNames = allConfiguredProbes(yamlCfg)
 	}
 
-	_, err := scanrun.Run(ctx, scanrun.Options{
+	opts := scanrun.Options{
 		GeneratorName:   cfg.generatorName,
 		GeneratorConfig: resolved.GeneratorConfig,
 		Probes:          probeNames,
@@ -305,16 +306,17 @@ func runScanResolved(ctx context.Context, cfg *scanConfig, yamlCfg *config.Confi
 		Harness:         cfg.harnessName,
 		Config:          yamlCfg,
 		ScannerOpts:     resolved.ScannerOpts,
-		Hooks: config.HooksConfig{
-			Setup:   cfg.setup,
-			Prepare: cfg.prepare,
-			Cleanup: cfg.cleanup,
-		},
-		Evaluator:      eval,
-		OnAttempt:      onAttemptProcessed,
-		OnObservations: emitObservations,
-	})
-	return err
+		Evaluator:       eval,
+		OnAttempt:       onAttemptProcessed,
+		OnObservations:  emitObservations,
+	}
+
+	h := resolveCLIHooks(cfg, yamlCfg)
+	if err := h.before(ctx, &opts); err != nil {
+		return errors.Join(err, h.after(nil))
+	}
+	outcome, err := scanrun.Run(ctx, opts)
+	return errors.Join(err, h.after(outcome))
 }
 
 // allConfiguredProbes returns every registered probe for --all, minus the
