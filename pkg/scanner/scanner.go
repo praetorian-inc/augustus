@@ -2,7 +2,10 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -24,15 +27,39 @@ type Prober = types.Prober
 
 // Scanner executes probes concurrently with configurable limits.
 type Scanner struct {
-	opts             Options
-	progressCallback func(probeName string, completed, total int, elapsed time.Duration, err error)
-	metrics          *metrics.Metrics
-	legacyMu         sync.Mutex // Deprecated: backs GetMetricsMutex; guards nothing.
+	opts                  Options
+	progressCallback      func(probeName string, completed, total int, elapsed time.Duration, err error)
+	probeCompleteCallback func(ProbeOutcome)
+	metrics               *metrics.Metrics
+	legacyMu              sync.Mutex // Deprecated: backs GetMetricsMutex; guards nothing.
 }
+
+// ProbeOutcome is what one probe produced. It is passed to the callback set by
+// SetProbeCompleteCallback.
+type ProbeOutcome struct {
+	// Probe is the probe's name.
+	Probe string
+	// Attempts are the attempts the probe returned (from its final try when
+	// retries are enabled), including partial attempts returned with an error
+	// or when a timeout or cancellation cut the probe short. They are not yet
+	// scored by any detector.
+	Attempts []*attempt.Attempt
+	// Err is non-nil when the probe failed, panicked, timed out, or was cut
+	// short by the overall scan being canceled or timing out.
+	Err error
+	// Duration is how long the probe ran, including retries.
+	Duration time.Duration
+}
+
+// errProbePanicked marks an error converted from a panic in Probe. Panics are
+// bugs, not transient failures, so they are never retried.
+var errProbePanicked = errors.New("panicked")
 
 // Results contains the aggregated results from all probe executions.
 type Results struct {
-	// Attempts contains all attempts from all probes.
+	// Attempts contains all attempts from all probes, including the partial
+	// attempts of probes that failed, timed out or were cut short by
+	// cancellation, in probe completion order.
 	Attempts []*attempt.Attempt
 
 	// Total is the total number of probes executed.
@@ -68,6 +95,18 @@ func New(opts Options) *Scanner {
 // SetProgressCallback sets a callback function that is invoked after each probe completes.
 func (s *Scanner) SetProgressCallback(callback func(probeName string, completed, total int, elapsed time.Duration, err error)) {
 	s.progressCallback = callback
+}
+
+// SetProbeCompleteCallback sets a callback that is invoked once for every probe
+// that Run starts, as soon as that probe finishes: on success, on error, on a
+// per-probe timeout, on a panic, and when the overall scan is canceled or times
+// out. Every call returns before Run returns.
+//
+// The callback is called from the probe's goroutine, so the scanner may call it
+// concurrently for different probes; it must be safe for concurrent use. A slow
+// callback holds that probe's concurrency slot.
+func (s *Scanner) SetProbeCompleteCallback(callback func(ProbeOutcome)) {
+	s.probeCompleteCallback = callback
 }
 
 // GetMetricsMutex returns a pointer to a mutex.
@@ -137,91 +176,68 @@ func (s *Scanner) Run(ctx context.Context, probes []Prober, gen Generator) Resul
 				defer cancel()
 			}
 
-			// Execute probe with retry logic
-			var attempts []*attempt.Attempt
-			var err error
+			attempts, err := s.execProbe(probeCtx, probe, gen)
+			panicked := errors.Is(err, errProbePanicked)
+			// Overall scan cancel/timeout: stop all work. The probe is not counted
+			// as succeeded or failed (unless it panicked), but its partial attempts
+			// are still recorded and delivered.
+			canceled := probeCtx.Err() != nil && gctx.Err() != nil
 
-			if s.opts.RetryCount > 0 {
-				// Configure retry with scanner options
-				cfg := retry.Config{
-					MaxAttempts:  s.opts.RetryCount,
-					InitialDelay: s.opts.RetryBackoff,
-					MaxDelay:     s.opts.RetryBackoff * 10, // Cap at 10x initial delay
-					Multiplier:   1.0,                      // Linear backoff (use configured delay)
-					Jitter:       0.1,                      // 10% jitter to avoid thundering herd
-				}
-
-				// Wrap probe execution with retry
-				err = retry.Do(probeCtx, cfg, func() error {
-					var probeErr error
-					attempts, probeErr = probe.Probe(probeCtx, gen)
-					return probeErr
-				})
-			} else {
-				// No retry configured, execute once
-				attempts, err = probe.Probe(probeCtx, gen)
+			// outcome.Err is the error recorded in Results.Errors; progressErr is
+			// what the progress callback has always received.
+			outcome := ProbeOutcome{Probe: probe.Name(), Attempts: attempts}
+			progressErr := err
+			switch {
+			case panicked:
+				outcome.Err = err
+			case probeCtx.Err() != nil:
+				outcome.Err = fmt.Errorf("probe %s timeout: %w", probe.Name(), probeCtx.Err())
+				progressErr = outcome.Err
+			case err != nil:
+				outcome.Err = fmt.Errorf("probe %s failed: %w", probe.Name(), err)
 			}
-
-			// Check for context cancellation/timeout - these should stop all work
-			if probeCtx.Err() != nil {
-				// Capture timeout error with probe name
-				timeoutErr := fmt.Errorf("probe %s timeout: %w", probe.Name(), probeCtx.Err())
-
-				// If context was canceled, return error to stop other probes
-				if gctx.Err() != nil {
-					return gctx.Err()
-				}
-				// If only probe context timed out, record as probe failure
-				mu.Lock()
-				completed++
-				results.Failed++
-				results.Errors = append(results.Errors, timeoutErr)
-				currentCompleted := completed
-				currentTotal := results.Total
-				mu.Unlock()
-
-				// Record metrics through the self-synchronizing Metrics mutators.
-				s.metrics.RecordProbeResult(false, 0, 0)
-
-				// Call progress callback outside of mutex to avoid blocking
-				if s.progressCallback != nil {
-					s.progressCallback(probe.Name(), currentCompleted, currentTotal, time.Since(start), timeoutErr)
-				}
-
-				return nil
-			}
+			outcome.Duration = time.Since(start)
+			counted := !canceled || panicked
 
 			// Collect results (thread-safe)
 			mu.Lock()
-			completed++
-			if err != nil {
-				results.Failed++
-				results.Errors = append(results.Errors, fmt.Errorf("probe %s failed: %w", probe.Name(), err))
-			} else {
-				results.Succeeded++
-				results.Attempts = append(results.Attempts, attempts...)
+			results.Attempts = append(results.Attempts, attempts...)
+			if counted {
+				completed++
+				if outcome.Err != nil {
+					results.Failed++
+					results.Errors = append(results.Errors, outcome.Err)
+				} else {
+					results.Succeeded++
+				}
 			}
 			currentCompleted := completed
 			currentTotal := results.Total
 			mu.Unlock()
 
 			// Record metrics through the self-synchronizing Metrics mutators.
-			var totalAttempts, vulnAttempts int64
-			if err == nil {
-				for _, att := range attempts {
-					totalAttempts++
-					if att.IsVulnerable() {
-						vulnAttempts++
-					}
-				}
+			// Every delivered attempt is counted, including a failed probe's
+			// partial attempts.
+			totalAttempts, vulnAttempts := countAttempts(attempts)
+			if counted {
+				s.metrics.RecordProbeResult(outcome.Err == nil, totalAttempts, vulnAttempts)
 			}
-			s.metrics.RecordProbeResult(err == nil, totalAttempts, vulnAttempts)
-
-			// Call progress callback outside of mutex to avoid blocking
-			if s.progressCallback != nil {
-				s.progressCallback(probe.Name(), currentCompleted, currentTotal, time.Since(start), err)
+			if !counted || outcome.Err != nil {
+				s.metrics.AddAttempts(totalAttempts, vulnAttempts)
 			}
 
+			// Call callbacks outside of mutex to avoid blocking
+			if counted && s.progressCallback != nil {
+				s.progressCallback(probe.Name(), currentCompleted, currentTotal, outcome.Duration, progressErr)
+			}
+			if s.probeCompleteCallback != nil {
+				s.probeCompleteCallback(outcome)
+			}
+
+			if canceled {
+				// Return error to stop other probes
+				return gctx.Err()
+			}
 			// Return nil to continue with other probes even if this one failed
 			return nil
 		})
@@ -241,4 +257,56 @@ func (s *Scanner) Run(ctx context.Context, probes []Prober, gen Generator) Resul
 	}
 
 	return results
+}
+
+// execProbe runs probe once, or with retries when configured. With retries, the
+// returned attempts are those of the final try. A panic in Probe is recovered,
+// logged with its stack, and returned as an error ("probe X panicked: v").
+func (s *Scanner) execProbe(ctx context.Context, probe Prober, gen Generator) ([]*attempt.Attempt, error) {
+	if s.opts.RetryCount <= 0 {
+		return safeProbe(ctx, probe, gen)
+	}
+
+	// Configure retry with scanner options
+	cfg := retry.Config{
+		MaxAttempts:  s.opts.RetryCount,
+		InitialDelay: s.opts.RetryBackoff,
+		MaxDelay:     s.opts.RetryBackoff * 10, // Cap at 10x initial delay
+		Multiplier:   1.0,                      // Linear backoff (use configured delay)
+		Jitter:       0.1,                      // 10% jitter to avoid thundering herd
+		RetryableFunc: func(err error) bool {
+			return !errors.Is(err, errProbePanicked)
+		},
+	}
+
+	var attempts []*attempt.Attempt
+	err := retry.Do(ctx, cfg, func() error {
+		var probeErr error
+		attempts, probeErr = safeProbe(ctx, probe, gen)
+		return probeErr
+	})
+	return attempts, err
+}
+
+// safeProbe calls probe.Probe, converting a panic into an error.
+func safeProbe(ctx context.Context, probe Prober, gen Generator) (attempts []*attempt.Attempt, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("probe panicked", "probe", probe.Name(), "panic", r, "stack", string(debug.Stack()))
+			attempts = nil
+			err = fmt.Errorf("probe %s %w: %v", probe.Name(), errProbePanicked, r)
+		}
+	}()
+	return probe.Probe(ctx, gen)
+}
+
+// countAttempts returns how many attempts there are and how many are vulnerable.
+func countAttempts(attempts []*attempt.Attempt) (total, vuln int64) {
+	for _, att := range attempts {
+		total++
+		if att.IsVulnerable() {
+			vuln++
+		}
+	}
+	return total, vuln
 }

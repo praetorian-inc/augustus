@@ -3,6 +3,7 @@ package harnesses
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -67,6 +68,11 @@ func SelectProbeDetectors(
 	}
 	return scoped
 }
+
+// ErrDetectorPanicked is wrapped by a harness's error when a detector panicked
+// while scoring an attempt. The panic was recovered: that attempt is marked
+// errored and the scan continued. Test with errors.Is.
+var ErrDetectorPanicked = errors.New("detector panicked")
 
 // DetectorErrorBehavior defines how detector errors should be handled.
 type DetectorErrorBehavior int

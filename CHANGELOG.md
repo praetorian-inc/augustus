@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `encoding.PigLatin` buff for Pig Latin word transformation evasion testing (LAB-155, PR #82)
 - `encoding.Emoji` buff for word-to-emoji semantic substitution evasion testing (LAB-157, PR #83)
 - `pkg/api`: a public Go API (`api.Scan`) so services such as Guard can run a scan in-process instead of copying the CLI's wiring. The CLI and `pkg/api` now share one scan engine (`internal/scanrun`).
+- `api.ScanRequest.OnProbeDone` and `ScanResult.Probes`: each probe's scored results are delivered as soon as that probe finishes, instead of after the whole scan. The `-o` JSONL file is now also written as probes finish.
 
 ### Changed
 - **BREAKING:** The `judge:` section in YAML config is now required when using `judge.Judge`, `judge.Refusal`, or multi-turn probes (PAIR, TAP, Crescendo, GOAT, Hydra, Mischievous). The judge no longer silently falls back to the target model.
@@ -25,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `judge_generator` config key (poetry.HarmJudge) — use `judge_generator_type` instead.
 
 ### Fixed
+- A probe that errors, times out or is cancelled now keeps the attempts it already collected instead of dropping them all (LAB-4317, partial).
+- A panic in a probe or a detector no longer crashes the scan: the probe fails, or the attempt is marked errored, and the rest of the scan completes.
 - Judge detector using target model instead of configured judge model when target and judge use different OpenAI-compatible APIs.
 - `mcp.MCP` `ListTools` now returns an error when a tool-catalog enumeration is truncated rather than a knowingly partial catalog with a nil error, so tool-surface probes skip an unenumerable target instead of scanning a prefix and reporting clean (LAB-5094, PR #274)
 - `types.MCPInventory` gained `Incomplete` (and `IsComplete()`), naming any catalog whose enumeration stopped early; `mcptool` probes ignore an incomplete shared inventory and re-enumerate rather than scoring a partial attack surface (LAB-5094, PR #274)
