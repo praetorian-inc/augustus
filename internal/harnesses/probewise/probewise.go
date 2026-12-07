@@ -234,25 +234,27 @@ func (p *Probewise) Run(
 	if scanErr != nil && len(allAttempts) == 0 {
 		return fmt.Errorf("scan failed with no results: %w", scanErr)
 	}
-	// Scoring was stopped by the grace bound: some attempts are unscored
-	// (marked errored). Probe failures and the scan error are still reported.
-	if scoreErr != nil {
-		return errors.Join(scoreErr, reportScanErrors(&results, scanErr, allAttempts), panicErr)
-	}
-
 	// If scan context expired, create a fresh context for evaluation.
 	evalCtx, evalCancel := createFreshEvalContext(ctx)
 	defer evalCancel()
 
-	// Call evaluator if provided (even with partial results). An
-	// errProbesErrored result is a verdict signal (some attempts never reached
-	// the model); capture it but do not return yet, so genuine probe-level
-	// failures still get reported below (LAB-4316).
+	// Call evaluator if provided (even with partial results, and even when
+	// scoring was cut off: unscored attempts are marked errored, never
+	// "safe"). An errProbesErrored result is a verdict signal (some attempts
+	// never reached the model); capture it but do not return yet, so genuine
+	// probe-level failures still get reported below (LAB-4316).
 	var evalErr error
 	if eval != nil && len(allAttempts) > 0 {
 		if err := eval.Evaluate(evalCtx, allAttempts); err != nil {
 			evalErr = fmt.Errorf("evaluation failed: %w", err)
 		}
+	}
+
+	// Scoring was stopped by the grace bound: some attempts are unscored
+	// (marked errored). Every error is reported: the cut-off, probe failures
+	// and the scan error, detector panics and the evaluation result.
+	if scoreErr != nil {
+		return errors.Join(scoreErr, reportScanErrors(&results, scanErr, allAttempts), panicErr, evalErr)
 	}
 
 	// Report any scan errors (probe failures or scan-level errors). These take

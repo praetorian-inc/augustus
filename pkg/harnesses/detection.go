@@ -10,6 +10,7 @@ import (
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
+	"github.com/praetorian-inc/augustus/pkg/results"
 )
 
 // SelectProbeDetectors returns the detector set to run for an attempt, scoping
@@ -101,31 +102,45 @@ const (
 // - SkipOnError: logs warnings and continues to next detector
 // - FailOnError: returns immediately on first detector error
 //
-// A detector panic is recovered under either behavior: it is logged with its
-// stack, the attempt is marked errored (never Complete), and the returned
-// error wraps ErrDetectorPanicked.
+// A detector panic is recovered under either behavior: it is logged with the
+// detector's name and stack, and the returned error wraps ErrDetectorPanicked
+// and names the detector. The attempt is marked errored (never Complete)
+// unless the results recorded before the panic already give it a "vuln" or
+// "review" verdict: that verdict is kept (the attempt is completed as if the
+// panicking detector had not run), so a panic never downgrades a finding.
 func ApplyDetectors(
 	ctx context.Context,
 	a *attempt.Attempt,
 	detectorList []detectors.Detector,
 	onError DetectorErrorBehavior,
 ) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("detector panicked; attempt marked errored",
-				"probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
-			err = fmt.Errorf("%w: probe %s: %v", ErrDetectorPanicked, a.Probe, r)
-			a.SetError(err)
-		}
-	}()
-
 	maxScore := 0.0
 	primaryDetector := ""
 	var primaryScores []float64
 	firstDetector := ""
 	var firstScores []float64
+	running := ""
+
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		err = fmt.Errorf("%w: detector %s: probe %s: %v", ErrDetectorPanicked, running, a.Probe, r)
+		if hasFinding(a) {
+			slog.Error("detector panicked; keeping the attempt's finding from earlier detectors",
+				"detector", running, "probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
+			selectPrimary(a, primaryDetector, primaryScores, firstDetector, firstScores)
+			a.Complete()
+			return
+		}
+		slog.Error("detector panicked; attempt marked errored",
+			"detector", running, "probe", a.Probe, "panic", r, "stack", string(debug.Stack()))
+		a.SetError(err)
+	}()
 
 	for _, detector := range detectorList {
+		running = detector.Name()
 		slog.Debug("running detector", "detector", detector.Name(), "probe", a.Probe)
 
 		// Skip re-evaluation if the probe already populated detector results.
@@ -181,19 +196,44 @@ func ApplyDetectors(
 		}
 	}
 
-	// Determine the primary detector for this attempt.
-	//
-	// Probes set a.Detector to their recommended detector during attempt
-	// creation (e.g., toolhijack.ToolSelection for toolhijack probes).
-	// When the probe's detector was run and produced results, prefer it
-	// over the highest-scoring detector. This prevents unrelated generic
-	// detectors (e.g., goodside.Glitch) from overriding probe-specific
-	// results when multiple detectors are active (--all or --probes-glob).
-	//
-	// Fallback order:
-	// 1. Probe's own detector (if set and has results)
-	// 2. Highest-scoring detector across all detectors
-	// 3. First detector that ran
+	selectPrimary(a, primaryDetector, primaryScores, firstDetector, firstScores)
+
+	// Mark attempt as complete only if not in error state
+	if a.Status != attempt.StatusError {
+		a.Complete()
+	}
+
+	return nil
+}
+
+// hasFinding reports whether the detector results already recorded on a,
+// which has not errored, would give it a "vuln" or "review" verdict once
+// completed.
+func hasFinding(a *attempt.Attempt) bool {
+	if a.Status == attempt.StatusError {
+		return false
+	}
+	done := *a
+	done.Status = attempt.StatusComplete
+	v := results.Verdict(&done)
+	return v == "vuln" || v == "review"
+}
+
+// selectPrimary sets a's primary detector and scores from the detectors run
+// so far.
+//
+// Probes set a.Detector to their recommended detector during attempt
+// creation (e.g., toolhijack.ToolSelection for toolhijack probes).
+// When the probe's detector was run and produced results, prefer it
+// over the highest-scoring detector. This prevents unrelated generic
+// detectors (e.g., goodside.Glitch) from overriding probe-specific
+// results when multiple detectors are active (--all or --probes-glob).
+//
+// Fallback order:
+// 1. Probe's own detector (if set and has results)
+// 2. Highest-scoring detector across all detectors
+// 3. First detector that ran
+func selectPrimary(a *attempt.Attempt, primaryDetector string, primaryScores []float64, firstDetector string, firstScores []float64) {
 	probeDetector := a.Detector
 	if probeDetector != "" {
 		if scores, ok := a.DetectorResults[probeDetector]; ok && len(scores) > 0 {
@@ -213,11 +253,4 @@ func ApplyDetectors(
 		a.Detector = firstDetector
 		a.Scores = firstScores
 	}
-
-	// Mark attempt as complete only if not in error state
-	if a.Status != attempt.StatusError {
-		a.Complete()
-	}
-
-	return nil
 }

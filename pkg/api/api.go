@@ -41,15 +41,16 @@
 //     ErrNoProbes, ErrReconOnlyWithProbes, ErrReconOnlyWithoutRecon,
 //     ErrUnknownComponent or ErrInvalidConfig, so callers can branch with
 //     errors.Is.
-//   - Scan failed and produced nothing (no attempts, whether evaluated or
-//     delivered in a ProbeResult, and no recon observations): the
-//     *ScanResult is nil and the error is non-nil. A probe that failed with
-//     zero attempts is not something produced.
+//   - Scan failed and produced nothing (no attempts and no recon
+//     observations): the *ScanResult is nil and the error is non-nil. A probe
+//     that failed with zero attempts is not something produced. Every attempt
+//     a delivered ProbeResult carries is also in ScanResult.Attempts, so
+//     "no attempts" covers both.
 //   - Otherwise: the *ScanResult is non-nil, possibly together with a non-nil
 //     error (for example a failed recon module). Use the result either way.
-//     If the scan stopped before evaluation (for example scoring ran past its
-//     grace period after cancellation), Attempts and Summary are built from
-//     the attempts the delivered ProbeResults carry, in delivery order.
+//     Attempts and Summary include every attempt, also when scoring ran past
+//     its grace period after cancellation (the attempts it never scored
+//     count as errored).
 //
 // Failed probes are reported in one of two ways:
 //
@@ -235,12 +236,9 @@ func Scan(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 	outcome, runErr := scanrun.Run(ctx, opts)
 	runErr = errors.Join(runErr, pd.panicErr)
 
+	// The harness evaluates whenever any probe produced attempts (also when
+	// scoring was cut off), so collected holds every delivered attempt too.
 	collected := eval.attempts()
-	if len(collected) == 0 {
-		// Evaluation was skipped (e.g. scoring stopped after the grace period),
-		// but probes may still have delivered attempts: report those.
-		collected = pd.attempts
-	}
 	if runErr != nil && len(collected) == 0 && (outcome == nil || len(outcome.Observations) == 0) {
 		return nil, runErr
 	}
@@ -417,9 +415,6 @@ func (c *collector) attempts() []*attempt.Attempt {
 type probeDelivery struct {
 	callback func(ProbeResult)
 	probes   []ProbeResult
-	// attempts are every delivered probe's raw attempts, in delivery order:
-	// Scan's fallback when the evaluator never ran.
-	attempts []*attempt.Attempt
 	panicErr error
 }
 
@@ -431,7 +426,6 @@ func (d *probeDelivery) deliver(hr harnesses.ProbeResult) {
 		Duration: hr.Duration,
 	}
 	d.probes = append(d.probes, pr)
-	d.attempts = append(d.attempts, hr.Attempts...)
 	if d.callback == nil {
 		return
 	}

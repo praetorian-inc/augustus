@@ -713,3 +713,90 @@ func TestMetrics_BackwardCompatShims_SnapshotAndExporter(t *testing.T) {
 	outNil := exporterNil.Export()
 	assert.Contains(t, outNil, "augustus_probes_total", "Export via nil-mutex deprecated constructor must produce output")
 }
+
+// startedProbe signals when it starts, then blocks until its context ends and
+// returns that context's error.
+type startedProbe struct {
+	mockProbe
+	started chan struct{}
+}
+
+func (p *startedProbe) Probe(ctx context.Context, _ scanner.Generator) ([]*attempt.Attempt, error) {
+	close(p.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A probe cut short by the caller's cancellation is reported as "canceled", a
+// probe cut short by a deadline (per-probe or overall) as "timeout".
+func TestScanner_Run_ProbeOutcomeErrDistinguishesCancelFromTimeout(t *testing.T) {
+	tests := []struct {
+		name        string
+		opts        scanner.Options
+		cancelScan  bool
+		wantText    string
+		notWantText string
+		wantIs      error
+		notWantIs   error
+	}{
+		{
+			name:        "overall cancel while the probe runs",
+			opts:        scanner.Options{Concurrency: 1},
+			cancelScan:  true,
+			wantText:    "probe slow canceled",
+			notWantText: "timeout",
+			wantIs:      context.Canceled,
+			notWantIs:   context.DeadlineExceeded,
+		},
+		{
+			name:        "per-probe deadline",
+			opts:        scanner.Options{Concurrency: 1, ProbeTimeout: 30 * time.Millisecond},
+			wantText:    "probe slow timeout",
+			notWantText: "canceled",
+			wantIs:      context.DeadlineExceeded,
+			notWantIs:   context.Canceled,
+		},
+		{
+			name:        "overall deadline",
+			opts:        scanner.Options{Concurrency: 1, Timeout: 30 * time.Millisecond},
+			wantText:    "probe slow timeout",
+			notWantText: "canceled",
+			wantIs:      context.DeadlineExceeded,
+			notWantIs:   context.Canceled,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			probe := &startedProbe{mockProbe: mockProbe{name: "slow"}, started: make(chan struct{})}
+
+			s := scanner.New(tt.opts)
+			var mu sync.Mutex
+			var outcomes []scanner.ProbeOutcome
+			s.SetProbeCompleteCallback(func(o scanner.ProbeOutcome) {
+				mu.Lock()
+				outcomes = append(outcomes, o)
+				mu.Unlock()
+			})
+			if tt.cancelScan {
+				go func() {
+					<-probe.started
+					cancel()
+				}()
+			}
+
+			s.Run(ctx, []scanner.Prober{probe}, &mockGenerator{})
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, outcomes, 1)
+			err := outcomes[0].Err
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantText)
+			assert.NotContains(t, err.Error(), tt.notWantText)
+			assert.ErrorIs(t, err, tt.wantIs)
+			assert.NotErrorIs(t, err, tt.notWantIs)
+		})
+	}
+}

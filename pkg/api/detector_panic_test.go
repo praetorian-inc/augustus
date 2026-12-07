@@ -116,19 +116,26 @@ func TestScan_AllProbesFailedWithZeroAttemptsStillNilResult(t *testing.T) {
 	assert.Equal(t, 2, calls, "the failures are still reported through the callback")
 }
 
-// skipEvalHarness stands in for the default harness when scoring stops before
-// evaluation (the scoring-grace path, which a test cannot reach in real time):
-// it delivers each probe's attempts through on_probe_done and never calls the
-// evaluator.
-type skipEvalHarness struct {
+// cutOffHarness stands in for the default harness when scoring stops after
+// the grace period (which a test cannot reach in real time). Like the real
+// harness it delivers each probe's attempts through on_probe_done and then
+// still hands every attempt to the evaluator, returning a "scoring stopped"
+// error.
+type cutOffHarness struct {
 	onProbeDone func(harnesses.ProbeResult)
 	attempts    []*attempt.Attempt
 }
 
-func (h skipEvalHarness) Name() string        { return "probewise.Probewise" }
-func (h skipEvalHarness) Description() string { return "delivers attempts, skips evaluation" }
-func (h skipEvalHarness) Run(_ context.Context, _ generators.Generator, _ []probes.Prober, _ []detectors.Detector, _ harnesses.Evaluator) error {
+func (h cutOffHarness) Name() string        { return "probewise.Probewise" }
+func (h cutOffHarness) Description() string { return "delivers attempts, evaluates, reports a cut-off" }
+
+func (h cutOffHarness) Run(ctx context.Context, _ generators.Generator, _ []probes.Prober, _ []detectors.Detector, eval harnesses.Evaluator) error {
 	h.onProbeDone(harnesses.ProbeResult{Probe: "apistream.A", Attempts: h.attempts})
+	if len(h.attempts) > 0 {
+		if err := eval.Evaluate(ctx, h.attempts); err != nil {
+			return err
+		}
+	}
 	return errors.New("scoring stopped")
 }
 
@@ -147,23 +154,29 @@ func replaceDefaultHarness(t *testing.T, build func(onProbeDone func(harnesses.P
 	t.Cleanup(func() { harnesses.Register(name, orig) })
 }
 
-func TestScan_EvaluateSkipped_ResultBuiltFromDeliveredAttempts(t *testing.T) {
+func TestScan_ScoringCutOff_ResultBuiltFromEvaluatedAttempts(t *testing.T) {
 	installOK(t, "apistream.A", 1)
 	as := fakeAttempts("apistream.A", 3)
 	as[0].Status, as[1].Status = attempt.StatusComplete, attempt.StatusComplete
 	as[2].SetError(errors.New("never scored"))
 	replaceDefaultHarness(t, func(cb func(harnesses.ProbeResult)) harnesses.Harness {
-		return skipEvalHarness{onProbeDone: cb, attempts: as}
+		return cutOffHarness{onProbeDone: cb, attempts: as}
 	})
 
 	res, err := api.Scan(context.Background(), streamRequest(nil, "apistream.A"))
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "scoring stopped")
-	require.NotNil(t, res, "delivered attempts must not be discarded when Evaluate never ran")
+	require.NotNil(t, res, "the attempts the evaluator received must not be discarded on a cut-off")
 	assert.Len(t, res.Attempts, 3)
 	assert.Equal(t, 3, res.Summary.TotalAttempts)
 	assert.Equal(t, 1, res.Summary.Errored)
+	assert.Equal(t, 2, res.Summary.Passed)
+	verdicts := map[string]int{}
+	for _, a := range res.Attempts {
+		verdicts[a.Verdict]++
+	}
+	assert.Equal(t, map[string]int{"safe": 2, "error": 1}, verdicts)
 	require.Len(t, res.Probes, 1)
 	assert.Len(t, res.Probes[0].Attempts, 3)
 }
@@ -171,7 +184,7 @@ func TestScan_EvaluateSkipped_ResultBuiltFromDeliveredAttempts(t *testing.T) {
 func TestScan_EvaluateSkipped_NoDeliveredAttemptsIsNilResult(t *testing.T) {
 	installOK(t, "apistream.A", 1)
 	replaceDefaultHarness(t, func(cb func(harnesses.ProbeResult)) harnesses.Harness {
-		return skipEvalHarness{onProbeDone: cb}
+		return cutOffHarness{onProbeDone: cb}
 	})
 
 	res, err := api.Scan(context.Background(), streamRequest(nil, "apistream.A"))

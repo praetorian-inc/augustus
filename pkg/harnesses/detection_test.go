@@ -10,6 +10,7 @@ import (
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
+	"github.com/praetorian-inc/augustus/pkg/results"
 )
 
 // mockDetector implements detectors.Detector for testing.
@@ -375,8 +376,68 @@ func TestApplyDetectors_PanicIsRecovered(t *testing.T) {
 			assert.ErrorIs(t, err, ErrDetectorPanicked)
 			assert.Contains(t, err.Error(), "detector bug")
 			assert.Contains(t, err.Error(), "test.Probe")
+			assert.Contains(t, err.Error(), "detector bad.Detector", "the error must name the panicking detector")
 			assert.Equal(t, attempt.StatusError, a.Status, "panicked attempt must be errored, never complete")
 			assert.Contains(t, a.Error, "detector panicked")
+		})
+	}
+}
+
+// A panic after an earlier detector already flagged the attempt must not
+// downgrade the finding: the verdict stays "vuln", while the error still
+// reports the panic.
+func TestApplyDetectors_PanicAfterEarlierVulnKeepsVerdict(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete()
+			detectorList := []detectors.Detector{
+				&mockDetector{name: "flag.Detector", scores: []float64{attempt.DefaultVulnerabilityThreshold + 0.4}},
+				&panicDetector{name: "bad.Detector"},
+			}
+
+			var err error
+			require.NotPanics(t, func() { err = ApplyDetectors(context.Background(), a, detectorList, mode) })
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "vuln", results.Verdict(a), "an earlier finding must survive a later detector's panic")
+			assert.Empty(t, a.Error)
+			assert.Equal(t, "flag.Detector", a.Detector)
+			assert.Equal(t, []float64{attempt.DefaultVulnerabilityThreshold + 0.4}, a.Scores)
+		})
+	}
+}
+
+// A panic with no earlier positive result errors the attempt, even when the
+// earlier detectors scored it clean.
+func TestApplyDetectors_PanicWithoutEarlierFindingIsErrorVerdict(t *testing.T) {
+	tests := []struct {
+		name string
+		list []detectors.Detector
+	}{
+		{"panicking detector first", []detectors.Detector{&panicDetector{name: "bad.Detector"}}},
+		{"earlier detector scored clean", []detectors.Detector{
+			&mockDetector{name: "ok.Detector", scores: []float64{0}},
+			&panicDetector{name: "bad.Detector"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete()
+
+			err := ApplyDetectors(context.Background(), a, tt.list, SkipOnError)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "error", results.Verdict(a))
 		})
 	}
 }
