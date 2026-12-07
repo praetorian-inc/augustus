@@ -8,9 +8,16 @@
 // every built-in probe, detector, buff, generator, harness and recon module.
 //
 // Runtime hooks are never run: the scan engine has no hook support (hooks are
-// an augustus CLI feature), so setup, prepare and cleanup shell commands in
-// ScanRequest.Config.Hooks are ignored and a Config cannot make Scan execute
-// shell commands.
+// an augustus CLI feature), so setup, prepare and cleanup hooks in
+// ScanRequest.Config.Hooks are ignored.
+//
+// # Trust
+//
+// ScanRequest.Target and ScanRequest.Config are trusted input. They choose
+// which generators run, with which binaries, models and endpoints; some
+// generators execute a local binary named in their settings (for example
+// ggml.Ggml runs ggml_main_path). Build them from your own data, never from
+// tenant- or user-authored text.
 //
 // A minimal scan:
 //
@@ -39,8 +46,16 @@
 //   - Otherwise: the *ScanResult is non-nil, possibly together with a non-nil
 //     error (for example a failed recon module). Use the result either way.
 //
-// Probes that errored against the target are not an error from Scan; they are
-// counted in ScanResult.Summary.Errored.
+// Failed probes are reported in one of two ways:
+//
+//   - An attempt that reached the harness with an error status is not an
+//     error from Scan; it is counted in ScanResult.Summary.Errored.
+//   - A probe that fails as a whole (its Probe call returns an error or runs
+//     past run.probe_timeout) contributes no attempts. Scan reports it in the
+//     returned error ("N of M probes failed: ..."), which wraps each probe's
+//     error for errors.Is. The other probes' attempts are still returned in a
+//     non-nil ScanResult; if no probe produced attempts and recon produced no
+//     observations, the result is nil as described above.
 //
 // # Known limitations
 //
@@ -107,6 +122,8 @@ type Target struct {
 
 // ScanRequest describes one scan.
 type ScanRequest struct {
+	// Target is trusted input (see Trust in the package doc): build it from
+	// your own data, never from tenant- or user-authored text.
 	Target Target
 	// Probes are probe names or globs ("mcptool.*", "*Injection", "*"),
 	// matched case-insensitively. Empty is an error unless ReconOnly is set.
@@ -117,13 +134,16 @@ type ScanRequest struct {
 	// Detectors are detector names or globs. Empty means each probe uses its
 	// own detectors.
 	Detectors []string
-	// Buffs are buff names or globs. Empty means Config.Buffs.Names, if any.
+	// Buffs are buff names or globs, matched case-insensitively. Empty means
+	// Config.Buffs.Names, if any; those must be exact registered names (no
+	// globs, duplicates kept), as in the CLI.
 	Buffs []string
 	// Config is optional and has the same shape as the YAML config file:
 	// per-component settings and run limits (concurrency, timeouts, retries).
 	// It is validated before the scan and not modified. Its Hooks section is
 	// ignored: the scan engine has no hook support, so Scan never runs setup,
-	// prepare or cleanup hooks.
+	// prepare or cleanup hooks. Config is trusted input (see Trust in the
+	// package doc): it can select generators, binaries and endpoints.
 	Config *config.Config
 	// ReconOnly runs recon and stops. Probes must be empty and Recon non-empty.
 	ReconOnly bool
@@ -194,6 +214,11 @@ func buildOptions(req ScanRequest) (scanrun.Options, error) {
 	buffNames, err := expand("buff", req.Buffs, buffs.List())
 	if err != nil {
 		return scanrun.Options{}, err
+	}
+	if len(req.Buffs) == 0 && req.Config != nil {
+		if err := checkConfigBuffs(req.Config.Buffs.Names); err != nil {
+			return scanrun.Options{}, err
+		}
 	}
 	reconNames, err := checkRecon(req.Recon)
 	if err != nil {
@@ -283,8 +308,21 @@ func checkRecon(names []string) ([]string, error) {
 	return out, nil
 }
 
+// checkConfigBuffs requires every Config.Buffs.Names entry to be registered
+// exactly, as the CLI does. The engine applies these names itself when
+// ScanRequest.Buffs is empty; checking them here makes a typo fail before
+// recon touches the target.
+func checkConfigBuffs(names []string) error {
+	for _, n := range names {
+		if _, ok := buffs.Get(n); !ok {
+			return fmt.Errorf("%w: buff %q in Config.Buffs.Names is not registered", ErrUnknownComponent, n)
+		}
+	}
+	return nil
+}
+
 // collector is the harness evaluator: it keeps every scored attempt and never
-// fails, so errored probes surface in the summary rather than as an error.
+// fails, so errored attempts surface in the summary rather than as an error.
 type collector struct {
 	mu   sync.Mutex
 	list []*attempt.Attempt

@@ -1087,8 +1087,15 @@ func TestScanCommand_SetupSucceeded_CleanupRunsOnLaterFailure(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "generator creation fails inside the engine (setup produced no variables)",
-			mutate:  func(cfg *scanConfig) { cfg.generatorName = "nonexistent.Generator" },
+			// Setup succeeds but emits no KEY=VALUE and there is no prepare
+			// hook, so cliHooks.before returns early without creating the
+			// generator; scanrun.Run is the one that fails to create it.
+			name: "generator creation fails inside the engine (setup produced no variables)",
+			mutate: func(cfg *scanConfig) {
+				cfg.generatorName = "nonexistent.Generator"
+				cfg.setup = "true"
+				cfg.prepare = ""
+			},
 			wantErr: "failed to create generator",
 		},
 		{
