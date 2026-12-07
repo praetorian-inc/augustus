@@ -20,9 +20,9 @@ import (
 // for that context to end, as a ctx-aware evaluator (e.g. an LLM judge) would.
 type ctxEvaluator struct {
 	block bool
-	// scoreCtx, if set, is waited on before returning. Run's scoring bound
-	// ends it by the same timer that reads scoringGrace, so waiting on it
-	// orders that read before the test's shortGrace cleanup.
+	// scoreCtx, if set, is waited on before returning. Run ends the scoring
+	// context once scoring is over, before evaluation starts, so this wait
+	// returns at once; it confirms scoring is finished when evaluation runs.
 	scoreCtx    *atomic.Pointer[context.Context]
 	called      atomic.Bool
 	hadDeadline atomic.Bool

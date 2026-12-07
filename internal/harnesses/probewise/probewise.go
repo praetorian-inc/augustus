@@ -81,9 +81,9 @@ func formatProgressStatus(probeErr error) (status, errMsg string) {
 }
 
 // scoringGrace bounds detection, and separately evaluation, once the scan
-// context is done or the scan was interrupted (e.g. run.timeout). Detection
-// gets scoringGrace from that point; evaluation gets a fresh scoringGrace when
-// it starts.
+// context is done, run.timeout expires, or the scan was interrupted. Detection
+// gets scoringGrace from that moment (even while probes are still unwinding);
+// evaluation gets a fresh scoringGrace when it starts.
 // var so tests can shorten it; never modified in production.
 var scoringGrace = 5 * time.Minute
 
@@ -92,9 +92,9 @@ var scoringGrace = 5 * time.Minute
 // it). Once trigger is done it returns a new context, independent of trigger's
 // cancellation, that expires after scoringGrace.
 //
-// Run passes a trigger that is done when the scan context is done or the scan
-// was interrupted, so evaluation is unbounded only after a scan that completed
-// normally on a live context.
+// Run calls it only once its trigger is done (the scan context is done,
+// run.timeout expired, or the scan was interrupted); after a scan that
+// completed normally on a live context evaluation runs on ctx, unbounded.
 func createFreshEvalContext(trigger context.Context) (context.Context, context.CancelFunc) {
 	return freshEvalContext(trigger, scoringGrace)
 }
@@ -156,8 +156,8 @@ func (p *Probewise) Run(
 	detectorList []detectors.Detector,
 	eval harnesses.Evaluator,
 ) error {
-	// Read once: the bound goroutine below outlives Run's deferred stopBound,
-	// so it must not read the package var.
+	// Read once: the grace countdown below may outlive Run, so it must not
+	// read the package var.
 	grace := scoringGrace
 
 	// Validate inputs
@@ -194,9 +194,10 @@ func (p *Probewise) Run(
 	s.SetProbeCompleteCallback(func(o scanner.ProbeOutcome) { outcomes <- o })
 
 	// Detection must not be cut short by scan cancellation or timeout: it runs
-	// on a context that ignores ctx's cancellation, bounded below once the scan
-	// has returned with ctx done or the scan interrupted. Its cause, when the
-	// bound fires, wraps context.DeadlineExceeded.
+	// on a context that ignores ctx's cancellation, bounded below by scoringGrace
+	// from the moment ctx is done, run.timeout expires or the scan is
+	// interrupted. Its cause, when the bound fires, wraps
+	// context.DeadlineExceeded.
 	scoreCtx, cancelScore := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelScore(nil)
 
@@ -220,19 +221,17 @@ func (p *Probewise) Run(
 		}
 	}()
 
-	results := s.Run(ctx, probeList, gen)
-
-	// graceTrigger is done once ctx is done (now or later), or now if the scan
-	// was interrupted (run.timeout expires on the scanner's own context, not
-	// ctx). From then on the remaining scoring gets scoringGrace to finish, and
-	// evaluation gets its own scoringGrace (createFreshEvalContext).
-	graceTrigger := ctx
-	if results.Error != nil {
-		interrupted, cancel := context.WithCancel(ctx)
-		cancel()
-		graceTrigger = interrupted
+	// trigger is done when ctx is done or run.timeout (opts.Timeout, the same
+	// deadline the scanner applies to its own context) expires. The scoring
+	// grace countdown is registered on it before the scan starts, so it begins
+	// the moment the scan is cancelled or times out, even while a slow probe
+	// keeps s.Run from returning.
+	trigger, stopTrigger := ctx, context.CancelFunc(func() {})
+	if opts.Timeout > 0 {
+		trigger, stopTrigger = context.WithTimeout(ctx, opts.Timeout)
 	}
-	stopBound := context.AfterFunc(graceTrigger, func() {
+	defer stopTrigger()
+	startGrace := func() {
 		t := time.NewTimer(grace)
 		defer t.Stop()
 		select {
@@ -240,22 +239,50 @@ func (p *Probewise) Run(
 			cancelScore(fmt.Errorf("scoring grace %v exceeded: %w", grace, context.DeadlineExceeded))
 		case <-scoreCtx.Done():
 		}
-	})
+	}
+	stopBound := context.AfterFunc(trigger, startGrace)
 	defer stopBound()
+
+	results := s.Run(ctx, probeList, gen)
+
+	// graceTrigger is done once trigger is done, or now if the scan was
+	// interrupted for another reason. In that fallback case the countdown
+	// starts now, unless trigger already started it (stopBound reports
+	// whether it prevented the AfterFunc, so the countdown runs at most once).
+	// Evaluation gets its own scoringGrace once graceTrigger is done.
+	graceTrigger := trigger
+	if results.Error != nil {
+		interrupted, cancel := context.WithCancel(ctx)
+		cancel()
+		graceTrigger = interrupted
+		if stopBound() {
+			go startGrace()
+		}
+	}
 	close(outcomes)
 	<-scored
+	// Scoring is over: end scoreCtx so the grace countdown stops now rather
+	// than running on through evaluation.
+	cancelScore(nil)
 
 	// Capture scanner-level errors but don't return yet - process partial results first.
 	// When the scan times out, finished and interrupted probes have their attempts in allAttempts.
 	scanErr := results.Error
 
-	// If scanner failed with zero attempts, nothing to process
+	// If scanner failed with zero attempts, nothing to evaluate. Probe errors
+	// (panics, sentinels such as types.ErrCatalogTruncated) are still reported.
 	if scanErr != nil && len(allAttempts) == 0 {
-		return fmt.Errorf("scan failed with no results: %w", scanErr)
+		return errors.Join(fmt.Errorf("scan failed with no results: %w", scanErr),
+			reportScanErrors(&results, scanErr, allAttempts), panicErr)
 	}
-	// Bounded by scoringGrace if ctx is done or the scan was interrupted;
-	// otherwise evaluation runs on ctx.
-	evalCtx, evalCancel := freshEvalContext(graceTrigger, grace)
+	// Bounded by a fresh scoringGrace if ctx is done, run.timeout expired or
+	// the scan was interrupted; otherwise evaluation runs on ctx (not trigger,
+	// so a run.timeout expiring mid-evaluation does not cut it off without
+	// grace).
+	evalCtx, evalCancel := ctx, context.CancelFunc(func() {})
+	if graceTrigger.Err() != nil {
+		evalCtx, evalCancel = freshEvalContext(graceTrigger, grace)
+	}
 	defer evalCancel()
 
 	// Call evaluator if provided (even with partial results, and even when
