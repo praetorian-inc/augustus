@@ -346,3 +346,37 @@ func TestApplyDetectors_NoProbeDetector_HighestScoreWins(t *testing.T) {
 	assert.Equal(t, "high.Detector", a.Detector)
 	assert.Equal(t, []float64{0.8}, a.Scores)
 }
+
+// panicDetector panics in Detect.
+type panicDetector struct{ name string }
+
+func (d *panicDetector) Name() string        { return d.name }
+func (d *panicDetector) Description() string { return "always panics" }
+func (d *panicDetector) Detect(context.Context, *attempt.Attempt) ([]float64, error) {
+	panic("detector bug")
+}
+
+func TestApplyDetectors_PanicIsRecovered(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete() // as real probes return it; a panic must not leave it looking scored
+			detectorList := []detectors.Detector{
+				&mockDetector{name: "ok.Detector", scores: []float64{0}},
+				&panicDetector{name: "bad.Detector"},
+			}
+
+			var err error
+			require.NotPanics(t, func() { err = ApplyDetectors(context.Background(), a, detectorList, mode) })
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bug")
+			assert.Contains(t, err.Error(), "test.Probe")
+			assert.Equal(t, attempt.StatusError, a.Status, "panicked attempt must be errored, never complete")
+			assert.Contains(t, a.Error, "detector panicked")
+		})
+	}
+}
