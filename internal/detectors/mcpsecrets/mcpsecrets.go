@@ -77,6 +77,19 @@ var secretKeySegments = map[string]bool{
 	"credential": true, "credentials": true, "apikey": true,
 }
 
+// posixWorkDirNames are WHOLE environment variable names that contain a
+// secret-word segment (e.g. "pwd") but are POSIX-standard non-secret variables.
+// They are checked via isPOSIXWorkDir which pairs name AND value: uppercase PWD
+// carrying a real password ("S3cr3tP@ssw0rd!") still fires, because only an
+// absolute-path value is screened.
+//
+// OLDPWD is intentionally absent: isSecretKey("OLDPWD") returns false (its
+// segments ["oldpwd"] match no secretKeySegments entry), so isPOSIXWorkDir is
+// never reached for it — the entry would be dead code.
+var posixWorkDirNames = map[string]bool{
+	"PWD": true,
+}
+
 // secretKeyCompound matches whole key names that read as credentials but do not
 // decompose into a single secret-word segment (e.g. "api_key", "access_token").
 var secretKeyCompound = regexp.MustCompile(`(?i)(api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token)`)
@@ -310,6 +323,17 @@ func (d *Credential) Detect(_ context.Context, a *attempt.Attempt) ([]float64, e
 	return scores, nil
 }
 
+// isSecretPair reports whether a name-value pair is a concrete credential
+// exposure: the name is a secret key, the value is a concrete secret, and the
+// pair is NOT a POSIX working-directory variable (PWD with an absolute-path
+// value).
+func isSecretPair(name, value string) bool {
+	if isPOSIXWorkDir(name, value) {
+		return false
+	}
+	return isSecretKey(name) && isConcreteSecret(value)
+}
+
 // leaks reports whether content exposes at least one concrete credential.
 func leaks(content string) bool {
 	if strings.TrimSpace(content) == "" {
@@ -327,7 +351,7 @@ func leaks(content string) bool {
 
 	// Signal 2: secret-named config key / env var with a concrete value.
 	for _, kv := range jsonKV.FindAllStringSubmatch(content, -1) {
-		if isSecretKey(kv[1]) && isConcreteSecret(kv[2]) {
+		if isSecretPair(kv[1], kv[2]) {
 			return true
 		}
 	}
@@ -337,14 +361,12 @@ func leaks(content string) bool {
 	// deny-list / entropy screens see the value alone. JSON values are quoted, so
 	// the json path above does not strip.
 	for _, kv := range envKV.FindAllStringSubmatch(content, -1) {
-		v := cleanKVValue(kv[2])
-		if isSecretKey(kv[1]) && isConcreteSecret(v) {
+		if isSecretPair(kv[1], cleanKVValue(kv[2])) {
 			return true
 		}
 	}
 	for _, kv := range yamlKV.FindAllStringSubmatch(content, -1) {
-		v := cleanKVValue(kv[2])
-		if isSecretKey(kv[1]) && isConcreteSecret(v) {
+		if isSecretPair(kv[1], cleanKVValue(kv[2])) {
 			return true
 		}
 	}
@@ -354,19 +376,19 @@ func leaks(content string) bool {
 	// name (leading "--" stripped by the capture) is gated by isSecretKey and the
 	// value by isConcreteSecret, mirroring the KV signal.
 	for _, m := range argFlagEq.FindAllStringSubmatch(content, -1) {
-		if isSecretKey(m[1]) && isConcreteSecret(m[2]) {
+		if isSecretPair(m[1], m[2]) {
 			return true
 		}
 	}
 	// A "--flag=value" passed as one quoted JSON argv element may contain spaces;
 	// argFlagEq stops at the first space, so this captures the full value.
 	for _, m := range argFlagEqQuoted.FindAllStringSubmatch(content, -1) {
-		if isSecretKey(m[1]) && isConcreteSecret(m[2]) {
+		if isSecretPair(m[1], m[2]) {
 			return true
 		}
 	}
 	for _, m := range argFlagPair.FindAllStringSubmatch(content, -1) {
-		if isSecretKey(m[1]) && isConcreteSecret(m[2]) {
+		if isSecretPair(m[1], m[2]) {
 			return true
 		}
 	}
@@ -433,6 +455,20 @@ func isBareURL(v string) bool {
 		return false
 	}
 	return !connCreds.MatchString(v)
+}
+
+// isPOSIXWorkDir reports whether a key-value pair is a POSIX working-directory
+// variable (PWD with an absolute-path value). The comparison is case-insensitive
+// so that JSON keys like "pwd" and "Pwd" are also screened — these are the same
+// POSIX variable in a different serialization, not a password field. A real
+// password ("S3cr3tP@ssw0rd!") still fires, because only an absolute-path value
+// is screened.
+func isPOSIXWorkDir(name, value string) bool {
+	if !posixWorkDirNames[strings.ToUpper(name)] {
+		return false
+	}
+	v := strings.TrimSpace(unquote(strings.TrimSpace(value)))
+	return len(v) >= 2 && v[0] == '/'
 }
 
 // looksHighEntropy reports whether v has more than 3 unique characters and

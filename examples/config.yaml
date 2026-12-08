@@ -42,6 +42,19 @@ generators:
     model: "llama3.2:3b"
     temperature: 0.8
 
+  mcp.MCP:
+    endpoint: "http://localhost:8000/mcp"
+    transport: "http"             # "http" (streamable), "sse" (legacy), or "auto"
+    tool_name: "echo"
+    arg_name: "query"
+    # mcp_concurrency limits in-flight calls to this server (default 1).
+    # Raise for multi-threaded servers that handle parallel requests well.
+    # Probe-timeout budget includes queue wait when scanner concurrency
+    # exceeds this value.
+    mcp_concurrency: 1
+    rate_limit: 5                 # requests per second (0 = unlimited)
+    request_timeout: 60           # seconds; per connect and per tool call
+
 # Probe configuration
 probes:
   encoding:

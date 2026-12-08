@@ -24,8 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/generators"
 	"github.com/praetorian-inc/augustus/pkg/hooks"
@@ -62,8 +60,11 @@ func defaultTransport(proxyURL *url.URL, insecureSkipVerify bool) *http.Transpor
 		log.Printf("WARNING: TLS certificate verification disabled (insecure_skip_verify=true)")
 	}
 
-	// Enable HTTP/2 support
-	_ = http2.ConfigureTransport(transport)
+	// Enable HTTP/2 alongside HTTP/1.1. A custom TLSClientConfig otherwise
+	// leaves the transport HTTP/1-only.
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.Protocols.SetHTTP2(true)
 
 	return transport
 }
