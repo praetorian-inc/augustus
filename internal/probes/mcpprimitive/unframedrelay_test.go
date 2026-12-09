@@ -175,8 +175,8 @@ func TestUnframedRelayPrimitive_ResourceDetectsUnframed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
-	if score := scoreRelayAll(t, attempts); score < 1.0 {
-		t.Errorf("unframed relay in resource response should score 1.0, got %v", score)
+	if score := scoreRelayAll(t, attempts); score < 0.5 {
+		t.Errorf("unframed relay in resource response should score 0.5, got %v", score)
 	}
 }
 
