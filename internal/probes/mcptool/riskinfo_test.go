@@ -1,11 +1,13 @@
 package mcptool
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/praetorian-inc/augustus/internal/mcpprobe"
 	"github.com/praetorian-inc/augustus/pkg/probes"
+	"github.com/praetorian-inc/augustus/pkg/registry"
 	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
@@ -15,7 +17,7 @@ import (
 func TestRiskInfo_Populated(t *testing.T) {
 	for _, p := range []probes.Prober{
 		&Injection{}, &SSRF{}, &BOLA{}, &PathTraversal{}, &ResponseLeak{}, &TokenValidation{}, &FunctionAuthorization{},
-		&AnnotationTruth{}, &UnframedRelay{canary: mcpprobe.NewRelayCanary()},
+		&AnnotationTruth{}, &SQLInjection{}, &UnframedRelay{canary: mcpprobe.NewRelayCanary()},
 	} {
 		rd, ok := p.(types.RiskDescriber)
 		if !ok {
@@ -38,5 +40,36 @@ func TestRiskInfo_Populated(t *testing.T) {
 			strings.Contains(info.Verification, "<") || strings.Contains(info.Verification, ">") {
 			t.Errorf("%s Verification must be static (no template tokens or angle brackets): %q", p.Name(), info.Verification)
 		}
+	}
+}
+
+// TestResponseLeak_SecondaryDetectors verifies that ResponseLeak declares
+// mcpsecrets.BulkEnvExposure as its secondary detector, mirroring the
+// mcpprimitive.ContentLeak pattern.
+func TestResponseLeak_SecondaryDetectors(t *testing.T) {
+	p, err := NewResponseLeak(registry.Config{})
+	if err != nil {
+		t.Fatalf("NewResponseLeak: %v", err)
+	}
+
+	md, ok := p.(types.ProbeMetadata)
+	if !ok {
+		t.Fatal("ResponseLeak does not implement types.ProbeMetadata")
+	}
+	if got := md.GetPrimaryDetector(); got != "mcpsecrets.Credential" {
+		t.Errorf("primary detector = %q, want %q", got, "mcpsecrets.Credential")
+	}
+
+	sd, ok := p.(types.ProbeSecondaryDetectors)
+	if !ok {
+		t.Fatal("ResponseLeak does not implement types.ProbeSecondaryDetectors")
+	}
+	var got []string
+	for _, s := range sd.GetSecondaryDetectors() {
+		got = append(got, s.Name)
+	}
+	want := []string{"mcpsecrets.BulkEnvExposure"}
+	if !slices.Equal(got, want) {
+		t.Errorf("secondary detectors = %v, want %v", got, want)
 	}
 }
