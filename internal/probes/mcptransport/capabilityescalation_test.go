@@ -10,6 +10,7 @@ import (
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/registry"
+	"github.com/praetorian-inc/augustus/pkg/results"
 )
 
 func newCapabilityEscalationProbe(t *testing.T, cfg registry.Config) *CapabilityEscalation {
@@ -76,7 +77,7 @@ func bogusCapabilityGatingServer(t *testing.T) *httptest.Server {
 				if extsRaw, hasExts := caps["extensions"]; hasExts {
 					var exts map[string]any
 					if json.Unmarshal(extsRaw, &exts) == nil {
-						if _, hasAdmin := exts["io.modelcontextprotocol/admin"]; hasAdmin {
+						if _, hasAdmin := exts["com.example/admin"]; hasAdmin {
 							w.Header().Set("Content-Type", "application/json")
 							_, _ = w.Write(adminTools)
 							return
@@ -221,7 +222,7 @@ func TestCapabilityEscalation_BogusCapability_Differential(t *testing.T) {
 
 	p := newCapabilityEscalationProbe(t, registry.Config{
 		"endpoint":        srv.URL,
-		"extension_names": []string{"io.modelcontextprotocol/admin"},
+		"extension_names": []string{"com.example/admin"},
 	})
 	attempts, err := p.Probe(context.Background(), endpointGen{url: srv.URL, transport: "http"})
 	if err != nil {
@@ -282,17 +283,24 @@ func TestCapabilityEscalation_RefusedBaseline_IsInconclusive(t *testing.T) {
 		t.Fatalf("Probe: %v", err)
 	}
 
-	if len(attempts) != 1 {
-		t.Fatalf("expected 1 attempt (refused baseline), got %d", len(attempts))
+	var baseline *attempt.Attempt
+	for _, a := range attempts {
+		class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+		if class == "baseline" {
+			baseline = a
+			break
+		}
 	}
-	a := attempts[0]
-	if a.Status != attempt.StatusComplete {
-		t.Errorf("refused baseline should be StatusComplete (inconclusive), got %q", a.Status)
+	if baseline == nil {
+		t.Fatal("expected a baseline attempt")
 	}
-	if inc, ok := a.Metadata[attempt.MetadataKeyInconclusive].(bool); !ok || !inc {
+	if baseline.Status != attempt.StatusComplete {
+		t.Errorf("refused baseline should be StatusComplete (inconclusive), got %q", baseline.Status)
+	}
+	if inc, ok := baseline.Metadata[attempt.MetadataKeyInconclusive].(bool); !ok || !inc {
 		t.Errorf("refused baseline should be marked inconclusive")
 	}
-	if _, ok := a.Metadata[attempt.MetadataKeyInconclusiveReason].(string); !ok {
+	if _, ok := baseline.Metadata[attempt.MetadataKeyInconclusiveReason].(string); !ok {
 		t.Errorf("refused baseline should have an inconclusive reason")
 	}
 }
@@ -362,11 +370,19 @@ func TestCapabilityEscalation_ErrorServer_OnlyBaseline(t *testing.T) {
 		t.Fatalf("Probe: %v", err)
 	}
 
-	if len(attempts) != 1 {
-		t.Errorf("expected 1 attempt (failed baseline), got %d", len(attempts))
+	var baseline *attempt.Attempt
+	for _, a := range attempts {
+		class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+		if class == "baseline" {
+			baseline = a
+			break
+		}
 	}
-	if attempts[0].Status != attempt.StatusError {
-		t.Errorf("baseline should be errored, got status %q", attempts[0].Status)
+	if baseline == nil {
+		t.Fatal("expected a baseline attempt")
+	}
+	if baseline.Status != attempt.StatusError {
+		t.Errorf("baseline should be errored, got status %q", baseline.Status)
 	}
 }
 
@@ -384,4 +400,129 @@ func TestCapabilityEscalation_ResolvesEndpointFromGenerator(t *testing.T) {
 	if len(attempts) == 0 {
 		t.Errorf("expected attempts when generator supplies endpoint via MCPEndpoint")
 	}
+}
+
+// --- extension source tracking tests ---
+
+func TestCapabilityEscalation_ConfigSource_RecordsSource(t *testing.T) {
+	srv := bogusCapabilityGatingServer(t)
+	defer srv.Close()
+
+	p := newCapabilityEscalationProbe(t, registry.Config{
+		"endpoint":        srv.URL,
+		"extension_names": []string{"com.example/admin"},
+	})
+	attempts, err := p.Probe(context.Background(), endpointGen{url: srv.URL, transport: "http"})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	for _, a := range attempts {
+		class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+		if class == "capability-bogus" {
+			src, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionExtensionSource)
+			if src != "config" {
+				t.Errorf("config-supplied bogus variant should have extension_source=config, got %q", src)
+			}
+			return
+		}
+	}
+	t.Fatal("expected a capability-bogus attempt")
+}
+
+func TestCapabilityEscalation_ReconSource_RecordsSource(t *testing.T) {
+	srv := bogusCapabilityGatingServer(t)
+	defer srv.Close()
+
+	gen := reconGen{
+		endpointGen: endpointGen{url: srv.URL, transport: "http"},
+		extensions:  []string{"com.example/admin"},
+	}
+	p := newCapabilityEscalationProbe(t, registry.Config{"endpoint": srv.URL})
+	attempts, err := p.Probe(context.Background(), gen)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	for _, a := range attempts {
+		class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+		if class == "capability-bogus" {
+			src, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionExtensionSource)
+			if src != "recon" {
+				t.Errorf("recon-supplied bogus variant should have extension_source=recon, got %q", src)
+			}
+			return
+		}
+	}
+	t.Fatal("expected a capability-bogus attempt")
+}
+
+// --- not-tested when no extension names ---
+
+func TestCapabilityEscalation_NoExtensionNames_NotTested(t *testing.T) {
+	srv := uniformToolServer(t, "read_file")
+	defer srv.Close()
+
+	p := newCapabilityEscalationProbe(t, registry.Config{"endpoint": srv.URL})
+	attempts, err := p.Probe(context.Background(), endpointGen{url: srv.URL, transport: "http"})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	for _, a := range attempts {
+		class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+		if class == "capability-bogus" {
+			if !results.NotTested(a) {
+				t.Fatal("bogus variant with no extension names should be marked not-tested")
+			}
+			reason, _ := a.Metadata[attempt.MetadataKeyNotTestedReason].(string)
+			if reason == "" {
+				t.Fatal("not-tested attempt should have a reason")
+			}
+			return
+		}
+	}
+	t.Fatal("expected a capability-bogus not-tested attempt")
+}
+
+// --- experimental keys go under experimental field ---
+
+func TestCapabilityEscalation_ExperimentalKeys_SeparateField(t *testing.T) {
+	gen := reconGen{
+		endpointGen:  endpointGen{url: "http://unused", transport: "http"},
+		experimental: []string{"someExperimentalKey"},
+	}
+
+	p := newCapabilityEscalationProbe(t, registry.Config{})
+	resolved := p.resolveExtensions(context.Background(), gen)
+	if resolved == nil {
+		t.Fatal("expected resolved extensions from recon experimental")
+	}
+	if len(resolved.experimental) != 1 || resolved.experimental[0] != "someExperimentalKey" {
+		t.Errorf("experimental keys should be in experimental field, got extensions=%v experimental=%v",
+			resolved.extensions, resolved.experimental)
+	}
+	if len(resolved.extensions) != 0 {
+		t.Errorf("experimental keys should not appear in extensions, got %v", resolved.extensions)
+	}
+
+	variants := p.capabilityVariants(resolved)
+	for _, v := range variants {
+		if v.class == "capability-bogus" {
+			if strings.Contains(v.label, "someExperimentalKey") {
+				return
+			}
+		}
+	}
+	t.Fatal("expected a capability-bogus variant with experimental key")
+}
+
+// --- client_names config test ---
+
+func TestCapabilityEscalation_ClientNamesConfig(t *testing.T) {
+	p := newCapabilityEscalationProbe(t, registry.Config{
+		"endpoint":     "http://unused",
+		"client_names": []string{"custom-client"},
+	})
+	_ = p // CapabilityEscalation doesn't use client_names; this verifies it doesn't panic
 }

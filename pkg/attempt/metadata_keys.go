@@ -402,4 +402,12 @@ const (
 	// A positive count means the variant unlocked additional tools. Zero with
 	// differential=true means the variant is a strict subset (fewer tools).
 	MetadataKeyMetadataInjectionNewTools = "mcptransport.metadata_injection_new_tools"
+
+	// MetadataKeyMetadataInjectionExtensionSource (string) records where the
+	// extension names for the capability-bogus variant came from: "config"
+	// (operator-supplied via extension_names) or "recon" (server-advertised
+	// extensions/experimental from MCPInventory). Config-sourced names score
+	// 1.0 (the operator suspects a gate); recon-sourced names score 0.5
+	// (may be spec-compliant capability negotiation).
+	MetadataKeyMetadataInjectionExtensionSource = "mcptransport.metadata_injection_extension_source"
 )

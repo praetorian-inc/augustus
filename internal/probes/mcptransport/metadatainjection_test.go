@@ -17,14 +17,19 @@ import (
 )
 
 // reconGen embeds endpointGen and implements types.MCPReconnaissance so tests
-// can exercise the initSweep protocol-version gate.
+// can exercise the initSweep protocol-version gate and extension resolution.
 type reconGen struct {
 	endpointGen
 	protocolVersion string
+	extensions      []string
+	experimental    []string
 }
 
 func (g reconGen) MCPInventory(_ context.Context) (*types.MCPInventory, error) {
-	return &types.MCPInventory{ProtocolVersion: g.protocolVersion}, nil
+	inv := &types.MCPInventory{ProtocolVersion: g.protocolVersion}
+	inv.Capabilities.Extensions = g.extensions
+	inv.Capabilities.Experimental = g.experimental
+	return inv, nil
 }
 
 // --- test helpers ---

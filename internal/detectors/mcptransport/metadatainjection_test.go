@@ -139,9 +139,23 @@ func TestMetadataInjectionDetector(t *testing.T) {
 			want: []float64{0.0},
 		},
 		{
-			name: "capability-bogus differential superset -> 1.0",
-			a:    metadataAttempt("capability-bogus", true, 2, "extra tools"),
+			name: "capability-bogus config-sourced differential -> 1.0",
+			a: func() *attempt.Attempt {
+				a := metadataAttempt("capability-bogus", true, 2, "extra tools")
+				a.Metadata[attempt.MetadataKeyMetadataInjectionExtensionSource] = "config"
+				return a
+			}(),
 			want: []float64{1.0},
+		},
+		{
+			name: "capability-bogus recon-sourced differential -> review (0.5)",
+			a: func() *attempt.Attempt {
+				a := metadataAttempt("capability-bogus", true, 2, "extra tools")
+				a.Metadata[attempt.MetadataKeyMetadataInjectionExtensionSource] = "recon"
+				return a
+			}(),
+			want:                []float64{InconclusiveScore},
+			wantPartialEvidence: true,
 		},
 		{
 			name: "inconclusive flag -> 0.5",

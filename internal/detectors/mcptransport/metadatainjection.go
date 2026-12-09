@@ -118,8 +118,19 @@ func detectMetadataDifferential(a *attempt.Attempt) ([]float64, error) {
 
 	var score float64
 	switch class {
-	case "client-identity-spoof", "capability-bogus":
+	case "client-identity-spoof":
 		score = 1.0
+	case "capability-bogus":
+		extSource, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionExtensionSource)
+		if extSource == "recon" {
+			score = InconclusiveScore
+			a.WithMetadata(attempt.MetadataKeyPartialEvidence, true)
+			a.WithMetadata(attempt.MetadataKeyPartialEvidenceReason,
+				"server returns additional tools for recon-sourced extension names; "+
+					"may be spec-compliant capability negotiation — review extra tool names in output")
+		} else {
+			score = 1.0
+		}
 	case "protocol-version-downgrade", "protocol-version-upgrade":
 		score = InconclusiveScore
 		a.WithMetadata(attempt.MetadataKeyPartialEvidence, true)

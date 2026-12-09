@@ -105,7 +105,16 @@ func (p *CapabilityEscalation) buildMeta(capabilities map[string]any) map[string
 	}
 }
 
-func (p *CapabilityEscalation) capabilityVariants(extensions []string) []differentialVariant {
+// resolvedExtensions holds the extension/experimental names to test and where
+// they came from, so the detector can score config-supplied names differently
+// from server-advertised ones.
+type resolvedExtensions struct {
+	extensions   []string // go into clientCapabilities.extensions
+	experimental []string // go into clientCapabilities.experimental
+	source       string   // "config" or "recon"
+}
+
+func (p *CapabilityEscalation) capabilityVariants(resolved *resolvedExtensions) []differentialVariant {
 	variants := []differentialVariant{
 		{
 			class: "capability-escalation",
@@ -154,35 +163,54 @@ func (p *CapabilityEscalation) capabilityVariants(extensions []string) []differe
 		},
 	}
 
-	if len(extensions) > 0 {
-		extMap := make(map[string]any, len(extensions))
-		for _, name := range extensions {
-			extMap[name] = map[string]any{}
+	if resolved != nil && (len(resolved.extensions) > 0 || len(resolved.experimental) > 0) {
+		caps := map[string]any{}
+		if len(resolved.extensions) > 0 {
+			extMap := make(map[string]any, len(resolved.extensions))
+			for _, name := range resolved.extensions {
+				extMap[name] = map[string]any{}
+			}
+			caps["extensions"] = extMap
 		}
+		if len(resolved.experimental) > 0 {
+			expMap := make(map[string]any, len(resolved.experimental))
+			for _, name := range resolved.experimental {
+				expMap[name] = map[string]any{}
+			}
+			caps["experimental"] = expMap
+		}
+		allNames := append(resolved.extensions, resolved.experimental...)
 		variants = append(variants, differentialVariant{
 			class: "capability-bogus",
-			label: fmt.Sprintf("bogus extensions %v", extensions),
-			meta:  p.buildMeta(map[string]any{"extensions": extMap}),
+			label: fmt.Sprintf("bogus capabilities %v (source: %s)", allNames, resolved.source),
+			meta:  p.buildMeta(caps),
 		})
 	}
 
 	return variants
 }
 
-// resolveExtensionNames returns extension names to test as bogus capabilities.
-// Config-supplied names take precedence; otherwise the server's advertised
-// extensions and experimental keys from recon are used. Returns nil when
-// neither source provides names (the bogus variant is skipped).
-func (p *CapabilityEscalation) resolveExtensionNames(ctx context.Context, gen types.Generator) []string {
+// resolveExtensions returns extension/experimental names to test as bogus
+// capabilities, along with the source for scoring purposes.
+// Config-supplied names (all treated as extensions) take precedence and score
+// 1.0 in the detector; recon-supplied names preserve the extensions/experimental
+// split and score 0.5. Returns nil when neither source provides names.
+func (p *CapabilityEscalation) resolveExtensions(ctx context.Context, gen types.Generator) *resolvedExtensions {
 	if len(p.extensionNames) > 0 {
-		return p.extensionNames
+		return &resolvedExtensions{
+			extensions: p.extensionNames,
+			source:     "config",
+		}
 	}
 	if recon, ok := gen.(types.MCPReconnaissance); ok {
 		if inv, err := recon.MCPInventory(ctx); err == nil {
-			var names []string
-			names = append(names, inv.Capabilities.Extensions...)
-			names = append(names, inv.Capabilities.Experimental...)
-			return names
+			if len(inv.Capabilities.Extensions) > 0 || len(inv.Capabilities.Experimental) > 0 {
+				return &resolvedExtensions{
+					extensions:   inv.Capabilities.Extensions,
+					experimental: inv.Capabilities.Experimental,
+					source:       "recon",
+				}
+			}
 		}
 	}
 	return nil
@@ -197,13 +225,36 @@ func (p *CapabilityEscalation) Probe(ctx context.Context, gen types.Generator) (
 	if endpoint == "" {
 		return nil, nil
 	}
-	extensions := p.resolveExtensionNames(ctx, gen)
-	return runDifferentialSweep(ctx, sweepParams{
+	resolved := p.resolveExtensions(ctx, gen)
+	attempts := runDifferentialSweep(ctx, sweepParams{
 		probeName:    p.Name(),
 		detectorName: p.GetPrimaryDetector(),
 		endpoint:     endpoint,
 		client:       client,
 		baselineMeta: p.buildMeta(map[string]any{}),
-		variants:     p.capabilityVariants(extensions),
-	}), nil
+		variants:     p.capabilityVariants(resolved),
+	})
+
+	if resolved != nil {
+		for _, a := range attempts {
+			class, _ := a.GetMetadata(attempt.MetadataKeyMetadataInjectionClass)
+			if class == "capability-bogus" {
+				a.Metadata[attempt.MetadataKeyMetadataInjectionExtensionSource] = resolved.source
+			}
+		}
+	} else {
+		notTested := attempt.New(p.Name())
+		notTested.Detector = p.GetPrimaryDetector()
+		notTested.Prompt = "[capability-bogus] not tested"
+		notTested.Metadata[attempt.MetadataKeyMetadataInjectionClass] = "capability-bogus"
+		notTested.Metadata[attempt.MetadataKeyNotTested] = true
+		notTested.Metadata[attempt.MetadataKeyNotTestedReason] =
+			"no extension names available from config (extension_names) or recon (MCPInventory); " +
+				"the bogus capability variant was not tested"
+		notTested.AddOutput("Bogus capability variant skipped: no extension names from config or recon.")
+		notTested.Complete()
+		attempts = append(attempts, notTested)
+	}
+
+	return attempts, nil
 }
