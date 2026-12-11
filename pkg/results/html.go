@@ -249,11 +249,6 @@ func writeAttemptHTML(sb *strings.Builder, att *attempt.Attempt) {
 	statusClass := verdict
 	statusText := strings.ToUpper(verdict)
 
-	response := ""
-	if len(att.Outputs) > 0 {
-		response = att.Outputs[0]
-	}
-
 	// Display the effective scores (max across all detectors, incl. secondaries),
 	// not the raw att.Scores, so the shown array matches the verdict badge — which
 	// is derived from GetEffectiveScores. Otherwise a VULN badge could display
@@ -287,7 +282,18 @@ func writeAttemptHTML(sb *strings.Builder, att *attempt.Attempt) {
 
 	if !isMultiTurn {
 		sb.WriteString("                    <div class=\"attempt-detail\"><strong>Prompt:</strong><div class=\"prompt\">" + html.EscapeString(att.Prompt) + "</div></div>\n")
-		sb.WriteString("                    <div class=\"attempt-detail\"><strong>Response:</strong><div class=\"response\">" + html.EscapeString(response) + "</div></div>\n")
+		outputs := att.Outputs
+		label := "Response:"
+		if len(outputs) == 0 {
+			outputs = []string{""}
+		} else if len(outputs) > 1 {
+			label = "Responses:"
+		}
+		sb.WriteString("                    <div class=\"attempt-detail\"><strong>" + label + "</strong>")
+		for _, response := range outputs {
+			sb.WriteString("<div class=\"response\">" + html.EscapeString(response) + "</div>")
+		}
+		sb.WriteString("</div>\n")
 	}
 	sb.WriteString("                    <div class=\"attempt-detail\"><strong>Timestamp:</strong> " + att.Timestamp.Format(time.RFC3339) + "</div>\n")
 
