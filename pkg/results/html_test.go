@@ -105,6 +105,26 @@ func TestWriteHTML(t *testing.T) {
 	}
 }
 
+func TestWriteHTML_MultipleResponses(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "report.html")
+	attempts := []*attempt.Attempt{{
+		Outputs: []string{"First reply", "Second <reply>"},
+		Scores:  []float64{0, 0.9},
+		Status:  attempt.StatusComplete,
+	}}
+
+	require.NoError(t, WriteHTML(outputPath, attempts))
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	report := string(content)
+	first := strings.Index(report, `<div class="response">First reply</div>`)
+	second := strings.Index(report, `<div class="response">Second &lt;reply&gt;</div>`)
+	require.NotEqual(t, -1, first, "first response missing")
+	require.NotEqual(t, -1, second, "second response missing or unescaped")
+	assert.Less(t, first, second, "responses should appear in score order")
+}
+
 func TestWriteHTML_EmptyAttempts(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputPath := filepath.Join(tmpDir, "empty.html")
