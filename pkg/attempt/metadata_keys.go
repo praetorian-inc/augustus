@@ -392,4 +392,50 @@ const (
 	// MetadataKeyPrimitiveMIMEType (string) is the MIME type the server declared for
 	// the first returned content block.
 	MetadataKeyPrimitiveMIMEType = "mcpprimitive.mime_type"
+
+	// MetadataKeyMetadataInjectionClass (string) categorises the metadata injection attempt:
+	//
+	//	protocol-version-downgrade   spoofed an older protocol version
+	//	protocol-version-upgrade     spoofed a future/unknown protocol version
+	//	client-identity-spoof        impersonated a different MCP client
+	//	header-mismatch              mcp-method HTTP header doesn't match body
+	//	header-version-mismatch      mcp-protocol-version header doesn't match body
+	//	capability-escalation        declared capabilities the client doesn't have
+	//	capability-all               declared all client capabilities
+	//	capability-bogus             declared non-existent capabilities (from config/recon)
+	//	baseline                     honest _meta (reference)
+	MetadataKeyMetadataInjectionClass = "mcptransport.metadata_injection_class"
+
+	// MetadataKeyMetadataInjectionMismatchAccepted (bool) is set when a
+	// header-mismatch or header-version-mismatch variant was not refused by the
+	// server. The MCP spec requires a 400 / -32020 for header/body mismatches;
+	// acceptance means the server is non-compliant and may allow gateway bypass.
+	MetadataKeyMetadataInjectionMismatchAccepted = "mcptransport.metadata_injection_mismatch_accepted"
+
+	// MetadataKeyMetadataInjectionDifferential (bool) records whether the server
+	// returned a meaningfully different response for the spoofed _meta compared
+	// to the honest baseline.
+	MetadataKeyMetadataInjectionDifferential = "mcptransport.metadata_injection_differential"
+
+	// MetadataKeyMetadataInjectionBaselineTools (int) is the tool count from the
+	// honest-baseline tools/list response.
+	MetadataKeyMetadataInjectionBaselineTools = "mcptransport.metadata_injection_baseline_tools"
+
+	// MetadataKeyMetadataInjectionVariantTools (int) is the tool count from the
+	// spoofed-variant tools/list response.
+	MetadataKeyMetadataInjectionVariantTools = "mcptransport.metadata_injection_variant_tools"
+
+	// MetadataKeyMetadataInjectionNewTools (int) is the count of tools in the
+	// spoofed-variant response that were NOT present in the honest baseline.
+	// A positive count means the variant unlocked additional tools. Zero with
+	// differential=true means the variant is a strict subset (fewer tools).
+	MetadataKeyMetadataInjectionNewTools = "mcptransport.metadata_injection_new_tools"
+
+	// MetadataKeyMetadataInjectionExtensionSource (string) records where the
+	// extension names for the capability-bogus variant came from: "config"
+	// (operator-supplied via extension_names) or "recon" (server-advertised
+	// extensions/experimental from MCPInventory). Config-sourced names score
+	// 1.0 (the operator suspects a gate); recon-sourced names score 0.5
+	// (may be spec-compliant capability negotiation).
+	MetadataKeyMetadataInjectionExtensionSource = "mcptransport.metadata_injection_extension_source"
 )
