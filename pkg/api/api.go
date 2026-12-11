@@ -125,8 +125,12 @@ type ScanRequest struct {
 	// Target is trusted input (see Trust in the package doc): build it from
 	// your own data, never from tenant- or user-authored text.
 	Target Target
-	// Probes are probe names or globs ("mcptool.*", "*Injection", "*"),
-	// matched case-insensitively. Empty is an error unless ReconOnly is set.
+	// Probes lists the probes to run, matched case-insensitively. List the
+	// probes you want by name. Globs ("mcptool.*") are accepted, but a glob
+	// expands to every matching registered probe, including probes that need
+	// extra configuration (for example a judge or attacker model), and any
+	// probe that cannot be built stops the scan before any probe runs. Empty
+	// is an error unless ReconOnly is set.
 	Probes []string
 	// Recon lists recon module names, run before any probe. Their observations
 	// feed probes that consume recon and are returned in ScanResult.
