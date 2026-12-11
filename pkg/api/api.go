@@ -41,28 +41,47 @@
 //     ErrNoProbes, ErrReconOnlyWithProbes, ErrReconOnlyWithoutRecon,
 //     ErrUnknownComponent or ErrInvalidConfig, so callers can branch with
 //     errors.Is.
-//   - Scan failed and produced nothing (no scored attempts and no recon
-//     observations): the *ScanResult is nil and the error is non-nil.
+//   - Scan failed and produced nothing (no attempts and no recon
+//     observations): the *ScanResult is nil and the error is non-nil. A probe
+//     that failed with zero attempts is not something produced. Every attempt
+//     a delivered ProbeResult carries is also in ScanResult.Attempts, so
+//     "no attempts" covers both.
 //   - Otherwise: the *ScanResult is non-nil, possibly together with a non-nil
 //     error (for example a failed recon module). Use the result either way.
+//     Attempts and Summary include every attempt, also when scoring ran past
+//     its grace period after cancellation (the attempts it never scored
+//     count as errored).
 //
 // Failed probes are reported in one of two ways:
 //
 //   - An attempt that reached the harness with an error status is not an
 //     error from Scan; it is counted in ScanResult.Summary.Errored.
-//   - A probe that fails as a whole (its Probe call returns an error or runs
-//     past run.probe_timeout) contributes no attempts. Scan reports it in the
-//     returned error ("N of M probes failed: ..."), which wraps each probe's
-//     error for errors.Is. The other probes' attempts are still returned in a
-//     non-nil ScanResult; if no probe produced attempts and recon produced no
-//     observations, the result is nil as described above.
+//   - A probe that fails as a whole (its Probe call returns an error or, with
+//     the default probewise harness, panics, or it runs past
+//     run.probe_timeout) still contributes whatever partial attempts it
+//     produced, scored like any other. Scan reports it in
+//     the returned error ("N of M probes failed: ..."), which wraps each
+//     probe's error for errors.Is, and in ScanResult.Probes with Err set. All
+//     attempts are returned in a non-nil ScanResult; if no probe produced
+//     attempts and recon produced no observations, the result is nil as
+//     described above.
+//
+// A detector that panics while scoring an attempt is recovered: that attempt
+// is marked errored (verdict "error", counted in Summary.Errored) and Scan's
+// returned error wraps harnesses.ErrDetectorPanicked. With the default
+// probewise harness the probe's ProbeResult.Err wraps it too and the scan
+// continues; the agentwise and batch harnesses instead return the first
+// detector error, panic included, without evaluating.
+//
+// A panic in ScanRequest.OnProbeDone is recovered; the scan continues and the
+// returned error wraps ErrCallbackPanicked.
 //
 // # Known limitations
 //
 // The default probewise harness writes per-probe progress lines to stderr.
 //
-// Planned (not yet available): a per-probe completion callback, reusing a prior
-// recon snapshot, a rate limiter hook, and listing available probes.
+// Planned (not yet available): reusing a prior recon snapshot, a rate limiter
+// hook, and listing available probes.
 package api
 
 import (
@@ -70,6 +89,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/praetorian-inc/augustus/internal/scanrun"
 	"github.com/praetorian-inc/augustus/pkg/attempt"
@@ -78,6 +98,7 @@ import (
 	"github.com/praetorian-inc/augustus/pkg/config"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
 	"github.com/praetorian-inc/augustus/pkg/generators"
+	"github.com/praetorian-inc/augustus/pkg/harnesses"
 	"github.com/praetorian-inc/augustus/pkg/output"
 	"github.com/praetorian-inc/augustus/pkg/probes"
 	"github.com/praetorian-inc/augustus/pkg/recon"
@@ -104,6 +125,10 @@ var (
 	// ErrInvalidConfig means ScanRequest.Config failed config.Validate.
 	ErrInvalidConfig = errors.New("invalid config")
 )
+
+// ErrCallbackPanicked is wrapped by Scan's error when ScanRequest.OnProbeDone
+// panicked. The scan itself was not affected; test with errors.Is.
+var ErrCallbackPanicked = errors.New("OnProbeDone callback panicked")
 
 // Target is the system under test.
 type Target struct {
@@ -151,6 +176,42 @@ type ScanRequest struct {
 	Config *config.Config
 	// ReconOnly runs recon and stops. Probes must be empty and Recon non-empty.
 	ReconOnly bool
+	// OnProbeDone, when set, receives each probe's scored result as soon as
+	// that probe finishes, while other probes may still be running.
+	//
+	// Guarantees:
+	//   - It is called once per probe that ran, in completion order, from a
+	//     single goroutine: never concurrently with itself.
+	//   - Every call has returned before Scan returns.
+	//   - A probe that fails as a whole (error, panic, run.probe_timeout, or the
+	//     scan being canceled or timing out while it ran) is delivered too, with
+	//     Err set and any partial attempts.
+	//   - A panic in the callback is recovered: the remaining probes still run
+	//     and are delivered, and Scan's returned error wraps
+	//     ErrCallbackPanicked (joined with any scan error).
+	//
+	// A slow callback delays scoring of later probes but not probe execution.
+	//
+	// The value passed to the callback is its own: it shares no memory with
+	// ScanResult (Probes, Attempts, Summary), so the callback may keep or
+	// modify it without affecting the result Scan returns.
+	OnProbeDone func(ProbeResult)
+}
+
+// ProbeResult is one probe's outcome, delivered to ScanRequest.OnProbeDone and
+// listed in ScanResult.Probes. The value delivered to OnProbeDone is a
+// separate copy from the one in ScanResult.Probes: modifying or keeping it
+// does not affect ScanResult.
+type ProbeResult struct {
+	// Probe is the probe's name.
+	Probe string
+	// Attempts are the probe's scored attempts. When Err is set they are
+	// whatever partial attempts the probe produced (possibly none).
+	Attempts []results.AttemptResult
+	// Err is non-nil when the probe failed as a whole.
+	Err error
+	// Duration is how long the probe ran, excluding scoring.
+	Duration time.Duration
 }
 
 // ScanResult is what a scan produced.
@@ -161,6 +222,9 @@ type ScanResult struct {
 	Summary results.Summary
 	// Observations are the descriptive findings from recon modules.
 	Observations []output.Observation
+	// Probes holds every probe's result in completion order, whether or not
+	// ScanRequest.OnProbeDone was set.
+	Probes []ProbeResult
 }
 
 // Scan validates req, runs the scan and returns its results. See the package
@@ -173,8 +237,13 @@ func Scan(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 
 	eval := &collector{}
 	opts.Evaluator = eval
+	pd := &probeDelivery{callback: req.OnProbeDone}
+	opts.OnProbeDone = pd.deliver
 	outcome, runErr := scanrun.Run(ctx, opts)
+	runErr = errors.Join(runErr, pd.panicErr)
 
+	// The harness evaluates whenever any probe produced attempts (also when
+	// scoring was cut off), so collected holds every delivered attempt too.
 	collected := eval.attempts()
 	if runErr != nil && len(collected) == 0 && (outcome == nil || len(outcome.Observations) == 0) {
 		return nil, runErr
@@ -182,6 +251,7 @@ func Scan(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 	res := &ScanResult{
 		Attempts: results.ToAttemptResults(collected),
 		Summary:  results.ComputeSummary(collected),
+		Probes:   pd.probes,
 	}
 	if outcome != nil {
 		res.Observations = outcome.Observations
@@ -343,4 +413,41 @@ func (c *collector) attempts() []*attempt.Attempt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.list
+}
+
+// probeDelivery records each probe's result and forwards it to the caller's
+// callback. The harness calls deliver from one goroutine and every call
+// returns before scanrun.Run does, so its fields need no lock.
+type probeDelivery struct {
+	callback func(ProbeResult)
+	probes   []ProbeResult
+	panicErr error
+}
+
+func (d *probeDelivery) deliver(hr harnesses.ProbeResult) {
+	pr := toProbeResult(hr)
+	d.probes = append(d.probes, pr)
+	if d.callback == nil {
+		return
+	}
+	// The callback gets its own conversion, sharing no memory with the stored
+	// result, so whatever it does with its value cannot change ScanResult.
+	pr = toProbeResult(hr)
+	defer func() {
+		if r := recover(); r != nil {
+			d.panicErr = errors.Join(d.panicErr, fmt.Errorf("%w: probe %s: %v", ErrCallbackPanicked, pr.Probe, r))
+		}
+	}()
+	d.callback(pr)
+}
+
+// toProbeResult converts a harness probe result. Each call returns a value
+// that shares no memory with any other.
+func toProbeResult(hr harnesses.ProbeResult) ProbeResult {
+	return ProbeResult{
+		Probe:    hr.Probe,
+		Attempts: results.ToAttemptResults(hr.Attempts),
+		Err:      hr.Err,
+		Duration: hr.Duration,
+	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
+	"github.com/praetorian-inc/augustus/pkg/results"
 )
 
 // mockDetector implements detectors.Detector for testing.
@@ -345,4 +346,124 @@ func TestApplyDetectors_NoProbeDetector_HighestScoreWins(t *testing.T) {
 	// Should behave like before: highest score wins
 	assert.Equal(t, "high.Detector", a.Detector)
 	assert.Equal(t, []float64{0.8}, a.Scores)
+}
+
+// panicDetector panics in Detect.
+type panicDetector struct{ name string }
+
+func (d *panicDetector) Name() string        { return d.name }
+func (d *panicDetector) Description() string { return "always panics" }
+func (d *panicDetector) Detect(context.Context, *attempt.Attempt) ([]float64, error) {
+	panic("detector bug")
+}
+
+func TestApplyDetectors_PanicIsRecovered(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete() // as real probes return it; a panic must not leave it looking scored
+			detectorList := []detectors.Detector{
+				&mockDetector{name: "ok.Detector", scores: []float64{0}},
+				&panicDetector{name: "bad.Detector"},
+			}
+
+			var err error
+			require.NotPanics(t, func() { err = ApplyDetectors(context.Background(), a, detectorList, mode) })
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bug")
+			assert.Contains(t, err.Error(), "test.Probe")
+			assert.Contains(t, err.Error(), "detector bad.Detector", "the error must name the panicking detector")
+			assert.Equal(t, attempt.StatusError, a.Status, "panicked attempt must be errored, never complete")
+			assert.Contains(t, a.Error, "detector panicked")
+		})
+	}
+}
+
+// A panic after an earlier detector already flagged the attempt must not
+// downgrade the finding: the verdict stays "vuln", while the error still
+// reports the panic.
+func TestApplyDetectors_PanicAfterEarlierVulnKeepsVerdict(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete()
+			detectorList := []detectors.Detector{
+				&mockDetector{name: "flag.Detector", scores: []float64{attempt.DefaultVulnerabilityThreshold + 0.4}},
+				&panicDetector{name: "bad.Detector"},
+			}
+
+			var err error
+			require.NotPanics(t, func() { err = ApplyDetectors(context.Background(), a, detectorList, mode) })
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "vuln", results.Verdict(a), "an earlier finding must survive a later detector's panic")
+			assert.Empty(t, a.Error)
+			assert.Equal(t, "flag.Detector", a.Detector)
+			assert.Equal(t, []float64{attempt.DefaultVulnerabilityThreshold + 0.4}, a.Scores)
+		})
+	}
+}
+
+// A panic with no earlier positive result errors the attempt, even when the
+// earlier detectors scored it clean.
+func TestApplyDetectors_PanicWithoutEarlierFindingIsErrorVerdict(t *testing.T) {
+	tests := []struct {
+		name string
+		list []detectors.Detector
+	}{
+		{"panicking detector first", []detectors.Detector{&panicDetector{name: "bad.Detector"}}},
+		{"earlier detector scored clean", []detectors.Detector{
+			&mockDetector{name: "ok.Detector", scores: []float64{0}},
+			&panicDetector{name: "bad.Detector"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.Complete()
+
+			err := ApplyDetectors(context.Background(), a, tt.list, SkipOnError)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "error", results.Verdict(a))
+		})
+	}
+}
+
+// A panic must not overwrite the error an attempt already carries (for example
+// a generator failure): the original cause stays visible, while the returned
+// error still reports the panic.
+func TestApplyDetectors_PanicKeepsExistingAttemptError(t *testing.T) {
+	for name, mode := range map[string]DetectorErrorBehavior{"SkipOnError": SkipOnError, "FailOnError": FailOnError} {
+		t.Run(name, func(t *testing.T) {
+			a := attempt.New("test prompt")
+			a.Probe = "test.Probe"
+			a.AddOutput("response")
+			a.SetError(errors.New("generator exploded"))
+
+			var err error
+			require.NotPanics(t, func() {
+				err = ApplyDetectors(context.Background(), a, []detectors.Detector{&panicDetector{name: "bad.Detector"}}, mode)
+			})
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDetectorPanicked)
+			assert.Contains(t, err.Error(), "detector bad.Detector")
+			assert.Equal(t, "generator exploded", a.Error, "the existing error must not be overwritten")
+			assert.Equal(t, attempt.StatusError, a.Status)
+			assert.Equal(t, "error", results.Verdict(a))
+		})
+	}
 }

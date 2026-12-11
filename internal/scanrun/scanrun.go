@@ -53,6 +53,11 @@ type Options struct {
 	Evaluator harnesses.Evaluator
 	// OnAttempt is called for each attempt as soon as it is scored.
 	OnAttempt func(*attempt.Attempt)
+	// OnProbeDone is called once per probe, as soon as that probe finishes and
+	// its attempts are scored (see harnesses.ProbeResult). Only the default
+	// probewise harness supports it: Run returns an error, before touching the
+	// target, when it is set with any other Harness.
+	OnProbeDone func(harnesses.ProbeResult)
 	// OnObservations is called once, after recon and before any probe runs,
 	// when recon modules were requested. A returned error aborts the scan.
 	OnObservations func([]output.Observation) error
@@ -65,12 +70,21 @@ type Outcome struct {
 }
 
 // Run executes one scan. The returned Outcome is nil only when the scan fails
-// before recon starts, i.e. generator creation fails; from then on it is always
+// before recon starts, i.e. OnProbeDone is set with a harness that does not
+// support it or generator creation fails; from then on it is always
 // non-nil, even when err is non-nil, so recon observations are never lost.
 // Outcome.Observations is empty when no recon ran. Config.Hooks is ignored.
 func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	yamlCfg := opts.Config
 	scannerOpts := opts.ScannerOpts
+
+	harnessName := opts.Harness
+	if harnessName == "" {
+		harnessName = DefaultHarness
+	}
+	if opts.OnProbeDone != nil && harnessName != DefaultHarness {
+		return nil, fmt.Errorf("OnProbeDone is only supported by the %s harness, not %s", DefaultHarness, harnessName)
+	}
 
 	genName := opts.GeneratorName
 	if genName == "" && opts.Generator != nil {
@@ -185,10 +199,6 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	}
 
 	// Create harness with resolved scanner options
-	harnessName := opts.Harness
-	if harnessName == "" {
-		harnessName = DefaultHarness
-	}
 	harnessConfig := registry.Config{
 		"scanner_opts": &scannerOpts,
 		"concurrency":  scannerOpts.Concurrency,
@@ -196,6 +206,9 @@ func Run(ctx context.Context, opts Options) (*Outcome, error) {
 	}
 	if opts.OnAttempt != nil {
 		harnessConfig["on_attempt_processed"] = opts.OnAttempt
+	}
+	if opts.OnProbeDone != nil {
+		harnessConfig["on_probe_done"] = opts.OnProbeDone
 	}
 	if len(probeDetectorOverrides) > 0 {
 		harnessConfig["probe_detector_overrides"] = probeDetectorOverrides

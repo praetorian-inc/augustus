@@ -6,8 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/detectors"
+	"github.com/praetorian-inc/augustus/pkg/harnesses"
 	"github.com/praetorian-inc/augustus/pkg/probes"
 	"github.com/praetorian-inc/augustus/pkg/registry"
 )
@@ -268,4 +272,29 @@ func TestBatchHarness_DefaultConfig(t *testing.T) {
 	if h.timeout != 30*time.Second {
 		t.Errorf("default timeout = %v, want 30s", h.timeout)
 	}
+}
+
+type panicRunDetector struct{}
+
+func (panicRunDetector) Name() string        { return "panic.Detector" }
+func (panicRunDetector) Description() string { return "always panics" }
+func (panicRunDetector) Detect(context.Context, *attempt.Attempt) ([]float64, error) {
+	panic("detector bug")
+}
+
+// A panicking detector must not crash the run (it runs on a probe goroutine,
+// where an unrecovered panic would kill the process): Run returns an error
+// wrapping harnesses.ErrDetectorPanicked.
+func TestBatchHarness_DetectorPanicReturnsError(t *testing.T) {
+	h, err := New(registry.Config{})
+	require.NoError(t, err)
+
+	probeList := []probes.Prober{newMockProbe("probe1", 0), newMockProbe("probe2", 0)}
+
+	require.NotPanics(t, func() {
+		err = h.Run(context.Background(), &mockGenerator{}, probeList, []detectors.Detector{panicRunDetector{}}, nil)
+	})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, harnesses.ErrDetectorPanicked)
 }
