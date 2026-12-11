@@ -202,8 +202,9 @@ func TestScanner_Run_ProbePanic_IsRecovered(t *testing.T) {
 	ps := []scanner.Prober{
 		newFnProbe("good", func(context.Context) ([]*attempt.Attempt, error) { return atts("g"), nil }),
 		newFnProbe("bad", func(context.Context) ([]*attempt.Attempt, error) {
-			var m map[string]int
-			m["x"] = 1 // runtime panic, not just panic(string)
+			// Genuine runtime error (index out of range), not panic(string).
+			s := make([]int, 0)
+			_ = s[len(s)]
 			return nil, nil
 		}),
 	}
