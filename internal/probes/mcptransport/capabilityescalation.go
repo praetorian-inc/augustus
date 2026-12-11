@@ -244,6 +244,7 @@ func (p *CapabilityEscalation) Probe(ctx context.Context, gen types.Generator) (
 		}
 	} else {
 		notTested := attempt.New(p.Name())
+		notTested.Probe = p.Name()
 		notTested.Detector = p.GetPrimaryDetector()
 		notTested.Prompt = "[capability-bogus] not tested"
 		notTested.Metadata[attempt.MetadataKeyMetadataInjectionClass] = "capability-bogus"
