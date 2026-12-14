@@ -33,6 +33,6 @@ permissions:
 jobs:
   graph:
     # Re-pin to the public-workflows release tag once PR #104 merges + tags.
-    uses: praetorian-inc/public-workflows/.github/workflows/graphify-graph.yml@a66c7d1a1e70762d840252cbfd1a025bf41cff7e  # v2.22.2
+    uses: praetorian-inc/public-workflows/.github/workflows/graphify-graph.yml@615200de4e6446ba9eed485e5f19ac8b2a524547  # v2.22.8
     permissions:
       contents: read
