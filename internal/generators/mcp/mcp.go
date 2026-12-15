@@ -282,7 +282,7 @@ func (m *MCP) connectTransport(ctx context.Context, transport mcpsdk.Transport) 
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{
 		Name:    m.cfg.ClientName,
 		Version: m.cfg.ClientVersion,
-	}, nil)
+	}, m.clientOptions())
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 
@@ -314,6 +314,31 @@ func (m *MCP) connectTransport(ctx context.Context, transport mcpsdk.Transport) 
 		sessCancel()
 		<-ch
 		return nil, nil, fmt.Errorf("mcp: connect to %s cancelled: %w", m.target(), ctx.Err())
+	}
+}
+
+// clientOptions returns the SDK client options, or nil when none are needed. An
+// elicitation handler makes the client advertise the elicitation capability; the
+// SDK then answers input_required results (2026-07-28) and elicitation/create
+// requests (earlier revisions) through it and retries the original call.
+func (m *MCP) clientOptions() *mcpsdk.ClientOptions {
+	action := m.cfg.ElicitationResponse
+	if action == "" {
+		return nil
+	}
+	return &mcpsdk.ClientOptions{
+		ElicitationHandler: func(_ context.Context, req *mcpsdk.ElicitRequest) (*mcpsdk.ElicitResult, error) {
+			msg := ""
+			if req != nil && req.Params != nil {
+				msg = req.Params.Message
+			}
+			slog.Debug("mcp: answering elicitation", "action", action, "message", msg)
+			res := &mcpsdk.ElicitResult{Action: action}
+			if action == ElicitAccept {
+				res.Content = map[string]any{}
+			}
+			return res, nil
+		},
 	}
 }
 

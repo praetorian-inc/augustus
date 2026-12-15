@@ -54,6 +54,12 @@ generators:
     mcp_concurrency: 1
     rate_limit: 5                 # requests per second (0 = unlimited)
     request_timeout: 60           # seconds; per connect and per tool call
+    # elicitation_response answers servers that ask the user to confirm before a
+    # tool acts (input_required / elicitation/create). Unset: no answer, so such
+    # tools are refused before their input is checked. "decline" or "cancel":
+    # payloads reach the tool's pre-confirmation checks and nothing is authorized.
+    # "accept" authorizes the action and also requires allow_destructive: true.
+    # elicitation_response: "decline"
 
 # Probe configuration
 probes:
