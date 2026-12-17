@@ -3,9 +3,11 @@ package results
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
+	"github.com/praetorian-inc/augustus/pkg/registry"
 )
 
 // ScanResult captures the complete output of a scan operation.
@@ -253,15 +255,25 @@ func isPartialEvidence(a *attempt.Attempt) bool {
 }
 
 // ToAttemptResult converts a single attempt to a simplified AttemptResult.
+//
+// The result shares no slices or maps with a or with any other AttemptResult:
+// Scores and Metadata (including nested maps and slices) are copies, so
+// modifying the result cannot change the attempt, and vice versa.
 func ToAttemptResult(a *attempt.Attempt) AttemptResult {
 	response := ""
 	if len(a.Outputs) > 0 {
 		response = a.Outputs[0]
 	}
-	scores := a.GetEffectiveScores()
+	// GetEffectiveScores may return a.Scores itself.
+	scores := slices.Clone(a.GetEffectiveScores())
 	// Verdict is the single source of truth: only "safe" passes (review/vuln/error
 	// all fail the pass bar), keeping Passed consistent with the disjoint summary.
 	passed := Verdict(a) == "safe"
+
+	// encodableMetadata copies only the top level; Clone copies nested maps and
+	// slices too. Every value it keeps JSON-encodes, so none is cyclic and the
+	// deep copy terminates.
+	metadata := registry.Config(encodableMetadata(a.Metadata)).Clone()
 
 	return AttemptResult{
 		Probe:     a.Probe,
@@ -273,7 +285,7 @@ func ToAttemptResult(a *attempt.Attempt) AttemptResult {
 		Verdict:   Verdict(a),
 		Status:    a.Status,
 		Error:     a.Error,
-		Metadata:  encodableMetadata(a.Metadata),
+		Metadata:  metadata,
 		Timestamp: a.Timestamp,
 	}
 }
