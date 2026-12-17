@@ -172,6 +172,20 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 		return nil, fmt.Errorf("mcptool.InconsistentAuthorization: target does not implement ToolInvoker")
 	}
 
+	// Pairing by name alone pairs unrelated tools (get_user / get_order), and
+	// every pair that differs becomes a finding. Without the classifier to
+	// confirm equivalence the probe would mostly report noise, so it does not
+	// run, and says so rather than returning an empty (clean-looking) result.
+	if p.pairClassifier == nil {
+		slog.Warn("mcptool.InconsistentAuthorization: no pair classifier configured (set TYPESAFE_API_KEY or classifier_config.api_key); not testing")
+		a := attempt.New("pair validation classifier not configured")
+		a.Probe = p.Name()
+		a.Detector = p.GetPrimaryDetector()
+		mcpprobe.MarkNotTested(a, "mcptool.InconsistentAuthorization requires the TypeSafe Jev classifier to confirm tool pairs are equivalent; set TYPESAFE_API_KEY or classifier_config.api_key")
+		a.Complete()
+		return []*attempt.Attempt{a}, nil
+	}
+
 	tools, err := p.resolveTools(ctx, gen)
 	if err != nil {
 		return nil, err

@@ -400,6 +400,7 @@ func dvmcpTool(name string) map[string]any {
 func TestInconsistentAuthz_Probe_NearNamePairProduced(t *testing.T) {
 	p, err := NewInconsistentAuthorization(registry.Config{})
 	require.NoError(t, err)
+	p.(*InconsistentAuthorization).pairClassifier = &mockProbeClassifier{p: 0.9}
 
 	gen := &mockEquivGenInvoker{
 		tools: []map[string]any{
@@ -427,12 +428,13 @@ func TestInconsistentAuthz_Probe_NearNamePairProduced(t *testing.T) {
 	assert.Equal(t, "get_user_roles", toolB)
 
 	method, _ := a.GetMetadata(mcpprobe.MetaEquivPairingMethod)
-	assert.Equal(t, "name-heuristic", method)
+	assert.Equal(t, "name-heuristic+jev-validated", method)
 }
 
 func TestInconsistentAuthz_Probe_SingleToolSkipped(t *testing.T) {
 	p, err := NewInconsistentAuthorization(registry.Config{})
 	require.NoError(t, err)
+	p.(*InconsistentAuthorization).pairClassifier = &mockProbeClassifier{p: 0.9}
 
 	gen := &mockEquivGenInvoker{
 		tools: []map[string]any{dvmcpTool("get_user_role")},
@@ -446,6 +448,7 @@ func TestInconsistentAuthz_Probe_SingleToolSkipped(t *testing.T) {
 func TestInconsistentAuthz_Probe_NoPairsFound(t *testing.T) {
 	p, err := NewInconsistentAuthorization(registry.Config{})
 	require.NoError(t, err)
+	p.(*InconsistentAuthorization).pairClassifier = &mockProbeClassifier{p: 0.9}
 
 	gen := &mockEquivGenInvoker{
 		tools: []map[string]any{
@@ -546,4 +549,35 @@ func TestInconsistentAuthz_Probe_PairValidationKeeps(t *testing.T) {
 
 	method, _ := attempts[0].GetMetadata(mcpprobe.MetaEquivPairingMethod)
 	assert.Contains(t, method, "jev-validated", "validated pair method should include jev-validated suffix")
+}
+
+// Without the classifier the probe does not run: it makes no tool calls and
+// returns one attempt marked not tested, so the scan does not read as clean.
+func TestInconsistentAuthz_Probe_NoClassifierNotTested(t *testing.T) {
+	t.Setenv("TYPESAFE_API_KEY", "")
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{
+			dvmcpTool("get_user_role"),
+			dvmcpTool("get_user_roles"),
+		},
+		responses: map[string]types.ToolResult{
+			"get_user_role":  {Text: `{"role": "viewer"}`},
+			"get_user_roles": {Text: `{"roles": ["admin"]}`},
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+
+	a := attempts[0]
+	assert.Equal(t, "mcptool.InconsistentAuthorization", a.Probe)
+	assert.Empty(t, a.Outputs, "no tool should be called without the classifier")
+	notTested, _ := a.GetMetadata(attempt.MetadataKeyNotTested)
+	assert.Equal(t, true, notTested)
+	reason, _ := a.GetMetadata(attempt.MetadataKeyNotTestedReason)
+	assert.Contains(t, reason, "TYPESAFE_API_KEY")
 }
