@@ -78,6 +78,7 @@ const (
 	keyArgName              = "arg_name"
 	keyArguments            = "arguments"
 	keyArgumentsTemplate    = "arguments_template"
+	keyConcurrency          = "mcp_concurrency"
 )
 
 // RequiredKeys returns config keys every MCP transport requires. A required
@@ -98,6 +99,7 @@ func OptionalKeys() []string {
 		keyRequestTimeout, keyPersistent, keyRateLimit, keyHeaders,
 		keyInsecureSkipVerify, keyDisableStandaloneSSE, keyProxy, keyTransport,
 		keyMode, keyToolName, keyArgName, keyArguments, keyArgumentsTemplate,
+		keyConcurrency,
 	}
 }
 
@@ -140,7 +142,14 @@ type Config struct {
 	APIKey         string        // Substituted for $KEY in headers and argument templates.
 	RequestTimeout time.Duration // Deadline for connect+handshake and for each tool call.
 	RateLimit      float64       // Requests per second (0 = unlimited).
-	Persistent     bool          // Reuse one initialized session across Generate calls (closed by ClearHistory).
+	// Max concurrent in-flight calls to this server (default 1, must be
+	// positive). The semaphore is acquired inside withSession under the
+	// caller's context, so probe-timeout budget includes queue wait when the
+	// scanner launches more probes than mcp_concurrency allows in parallel.
+	// With the current MCP probe count (~10) and typical call latency (<2s),
+	// the queue overhead is well within the default 60s probe timeout.
+	Concurrency int
+	Persistent  bool // Reuse one initialized session across Generate calls (closed by ClearHistory).
 }
 
 // DefaultConfig returns a Config with sensible defaults. Persistent defaults to
@@ -154,6 +163,7 @@ func DefaultConfig() Config {
 		Headers:        make(map[string]string),
 		Arguments:      make(map[string]any),
 		RequestTimeout: 60 * time.Second,
+		Concurrency:    1,
 		Persistent:     true,
 	}
 }
@@ -189,6 +199,12 @@ func ConfigFromMap(m registry.Config) (Config, error) {
 		return cfg, err
 	} else {
 		cfg.RateLimit = rl
+	}
+
+	if conc, err := parseConcurrency(m); err != nil {
+		return cfg, err
+	} else if conc > 0 {
+		cfg.Concurrency = conc
 	}
 
 	// Transport connection details.
@@ -265,6 +281,32 @@ func quotedList(names []string) string {
 		quoted[i] = fmt.Sprintf("%q", n)
 	}
 	return strings.Join(quoted, ", ")
+}
+
+// parseConcurrency reads keyConcurrency, accepting int or float64 and
+// clamping values below 1 with a warning. Non-numeric types are rejected
+// (matching parseRateLimit's strictness) rather than silently falling back.
+// Returns 0 when the key is absent (caller keeps its default).
+func parseConcurrency(m registry.Config) (int, error) {
+	switch v := m[keyConcurrency].(type) {
+	case nil:
+		return 0, nil
+	case int:
+		if v < 1 {
+			slog.Warn("mcp: mcp_concurrency must be positive; using 1", "requested", v)
+			return 1, nil
+		}
+		return v, nil
+	case float64:
+		iv := int(v)
+		if iv < 1 {
+			slog.Warn("mcp: mcp_concurrency must be positive; using 1", "requested", v)
+			return 1, nil
+		}
+		return iv, nil
+	default:
+		return 0, fmt.Errorf("mcp: mcp_concurrency must be a number, got %T", v)
+	}
 }
 
 // parseRateLimit reads a non-negative rate_limit accepting int or float.

@@ -169,7 +169,7 @@ func (g *AzureOpenAI) generateChat(ctx context.Context, conv *attempt.Conversati
 		req.Temperature = g.temperature
 	}
 	if g.maxTokens > 0 {
-		req.MaxTokens = g.maxTokens
+		req.MaxTokens = g.maxTokens //nolint:staticcheck // SA1019: keep sending max_tokens; not every OpenAI-compatible backend accepts max_completion_tokens.
 	}
 	if g.topP != 0 {
 		req.TopP = g.topP

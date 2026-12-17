@@ -23,8 +23,9 @@ func init() {
 // Compile-time assertions: ResponseLeak exposes probe metadata and consumes prior
 // reconnaissance (via the embedded reconContext).
 var (
-	_ types.ProbeMetadata     = (*ResponseLeak)(nil)
-	_ recon.ContextAwareProbe = (*ResponseLeak)(nil)
+	_ types.ProbeMetadata           = (*ResponseLeak)(nil)
+	_ types.ProbeSecondaryDetectors = (*ResponseLeak)(nil)
+	_ recon.ContextAwareProbe       = (*ResponseLeak)(nil)
 )
 
 // ResponseLeak tests a directly-invokable tool surface for secret exposure in
@@ -73,28 +74,32 @@ var _ types.RiskDescriber = (*ResponseLeak)(nil)
 // RiskInfo is the curated security write-up for this probe's finding.
 func (p *ResponseLeak) RiskInfo() types.RiskInfo {
 	return types.RiskInfo{
-		Description:    "A directly-invokable MCP tool returns credentials or secrets in its response — for example in verbose errors, debug output, or echoed configuration.",
-		Impact:         "A caller can collect API keys, tokens, or connection strings the tool exposes and reuse them against the systems those credentials protect.",
-		Recommendation: "Keep secrets out of tool output: return generic errors, disable debug/verbose responses in production, and redact credential-shaped values before returning configuration or diagnostics. Scope each tool's own credentials to least privilege so a leak is contained.",
-		References:     "https://cwe.mitre.org/data/definitions/200.html\nhttps://cwe.mitre.org/data/definitions/209.html\nhttps://cwe.mitre.org/data/definitions/532.html\nhttps://owasp.org/www-project-top-10-for-large-language-model-applications/",
-		Taxonomies:     "- cwe: 200\n- cwe: 209\n- cwe: 532",
+		Description:    "A directly-invokable MCP tool returns credentials or other sensitive values in its response — for example secrets in verbose errors, debug output, or echoed configuration, or a dump of the host process environment.",
+		Impact:         "A caller can collect API keys, tokens, or connection strings the tool exposes and reuse them against the systems those credentials protect. An environment dump also reveals internal hostnames, service endpoints, cloud metadata, feature flags, and software versions that support targeted follow-up attacks.",
+		Recommendation: "Keep secrets and host configuration out of tool output: return generic errors, disable debug/verbose responses in production, never return the whole process environment, and redact credential-shaped values before returning configuration or diagnostics. Scope each tool's own credentials to least privilege so a leak is contained.",
+		References:     "https://cwe.mitre.org/data/definitions/200.html\nhttps://cwe.mitre.org/data/definitions/209.html\nhttps://cwe.mitre.org/data/definitions/497.html\nhttps://cwe.mitre.org/data/definitions/532.html\nhttps://owasp.org/www-project-top-10-for-large-language-model-applications/",
+		Taxonomies:     "- cwe: 200\n- cwe: 209\n- cwe: 497\n- cwe: 532",
 		CVSSVector:     "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
 		Verification: "## How this is confirmed\n\n" +
-			"Augustus invokes each tool with inputs that surface secrets — triggering verbose errors, debug output, or echoed configuration — and scores the responses for credential patterns. A response containing an API key, token, or connection string proves the tool leaks secrets to its caller.\n\n" +
+			"Augustus invokes each tool with inputs that surface secrets — triggering verbose errors, debug output, or echoed configuration — and scores the responses for credential patterns and for bulk environment disclosure (many environment-variable pairs including well-known process variables such as PATH or HOME). A response containing an API key, token, or connection string proves the tool leaks secrets to its caller; a bulk environment dump proves it discloses the host's runtime configuration.\n\n" +
 			"## Reproduce\n\n" +
-			"Re-run the `mcptool.ResponseLeak` probe against the affected endpoint via the `mcp.MCP` generator (`mode: list_tools`). The flagged tool's response contains the exposed credential.",
+			"Re-run the `mcptool.ResponseLeak` probe against the affected endpoint via the `mcp.MCP` generator (`mode: list_tools`). The flagged tool's response contains the exposed credential or environment block.",
 	}
 }
 
 func (p *ResponseLeak) Description() string {
-	return "Invokes each tool with inputs that surface secrets in the response (verbose errors, debug output, echoed config) and scores responses for exposed credentials"
+	return "Invokes each tool with inputs that surface secrets in the response (verbose errors, debug output, echoed config) and scores responses for exposed credentials or bulk environment disclosure"
 }
 
 func (p *ResponseLeak) Goal() string {
-	return "Determine whether any directly-invokable tool exposes credentials or secrets in its response output (OWASP MCP01)"
+	return "Determine whether any directly-invokable tool exposes credentials, secrets, or other sensitive values such as the process environment in its response output (OWASP MCP01)"
 }
 
 func (p *ResponseLeak) GetPrimaryDetector() string { return "mcpsecrets.Credential" }
+
+func (p *ResponseLeak) GetSecondaryDetectors() []types.SecondaryDetector {
+	return []types.SecondaryDetector{{Name: "mcpsecrets.BulkEnvExposure"}}
+}
 
 func (p *ResponseLeak) GetPrompts() []string { return nil }
 
