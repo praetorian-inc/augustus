@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/generators"
+	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
 // ToolPair represents two tools identified as functionally equivalent candidates.
@@ -306,4 +308,94 @@ func EscapeXML(s string) string {
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	return s
+}
+
+// ValidatePairs uses a classifier to prune candidate pairs whose tool
+// descriptions and schemas do not suggest functional equivalence. Each pair
+// is evaluated independently; pairs where P(equivalent) < threshold are
+// dropped. When classifier is nil, all pairs pass through unchanged.
+func ValidatePairs(ctx context.Context, pairs []ToolPair, toolMap map[string]map[string]any, classifier types.Classifier, threshold float64) []ToolPair {
+	if classifier == nil || len(pairs) == 0 {
+		return pairs
+	}
+
+	const maxDescBytes = 300
+
+	validated := make([]ToolPair, 0, len(pairs))
+	for _, pair := range pairs {
+		if ctx.Err() != nil {
+			validated = append(validated, pair)
+			continue
+		}
+
+		toolA := toolMap[pair.ToolA]
+		toolB := toolMap[pair.ToolB]
+		if toolA == nil || toolB == nil {
+			continue
+		}
+
+		evidence := buildPairEvidence(pair.ToolA, toolA, pair.ToolB, toolB, maxDescBytes)
+		q := buildEquivalenceQuestion(pair.ToolA, pair.ToolB, evidence)
+
+		result, err := classifier.Classify(ctx, q)
+		if err != nil {
+			slog.Warn("mcptool.InconsistentAuthorization: pair validation classifier error; keeping pair",
+				"tool_a", pair.ToolA, "tool_b", pair.ToolB, "err", err)
+			validated = append(validated, pair)
+			continue
+		}
+
+		if result.P >= threshold {
+			slog.Info("mcptool.InconsistentAuthorization: pair validated as equivalent",
+				"tool_a", pair.ToolA, "tool_b", pair.ToolB, "p", result.P)
+			pair.Method += "+jev-validated"
+			validated = append(validated, pair)
+		} else {
+			slog.Info("mcptool.InconsistentAuthorization: pair pruned by classifier — not equivalent",
+				"tool_a", pair.ToolA, "tool_b", pair.ToolB, "p", result.P)
+		}
+	}
+	return validated
+}
+
+func buildPairEvidence(nameA string, toolA map[string]any, nameB string, toolB map[string]any, maxDesc int) string {
+	var b strings.Builder
+	writeTool := func(name string, tool map[string]any) {
+		desc, _ := tool["description"].(string)
+		if len(desc) > maxDesc {
+			desc = desc[:maxDesc] + "…"
+		}
+		params := leafParams(tool)
+		paramList := make([]string, 0, len(params))
+		for p, typ := range params {
+			paramList = append(paramList, p+"("+typ+")")
+		}
+		sort.Strings(paramList)
+		fmt.Fprintf(&b, "Tool: %s\nDescription: %s\nParameters: %s\n\n",
+			name, desc, strings.Join(paramList, ", "))
+	}
+	writeTool(nameA, toolA)
+	writeTool(nameB, toolB)
+	return b.String()
+}
+
+func buildEquivalenceQuestion(toolA, toolB, evidence string) types.Question {
+	return types.Question{
+		Instructions: fmt.Sprintf(
+			"Do the MCP tools %q and %q front the same operation on the same data? "+
+				"Two tools are equivalent when they perform the same query or action "+
+				"against the same underlying resource — differing only in name, "+
+				"response granularity, or cosmetic variation.",
+			toolA, toolB),
+		TrueCase: "The tools access the same underlying data or perform the same action. " +
+			"They differ only in naming convention (singular/plural, camelCase/snake_case), " +
+			"response format, or minor scope (e.g. one returns a single record, the other " +
+			"returns a list from the same resource). Calling both with the same input would " +
+			"exercise the same authorization path.",
+		FalseCase: "The tools serve genuinely different purposes — different resources, " +
+			"different operations, or different data domains. Their similar names are " +
+			"coincidental. Calling both would exercise independent authorization paths " +
+			"and comparing their responses would not reveal an authorization inconsistency.",
+		Evidence: evidence,
+	}
 }

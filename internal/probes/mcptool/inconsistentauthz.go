@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
+	"time"
 
+	"github.com/praetorian-inc/augustus/internal/classifiers/typesafe"
 	"github.com/praetorian-inc/augustus/internal/mcpprobe"
 	"github.com/praetorian-inc/augustus/internal/toolpolicy"
 	"github.com/praetorian-inc/augustus/internal/toolsig"
@@ -38,14 +41,24 @@ var (
 // probe calls both tools with identical arguments and records the differential
 // for the detector to score. The probe is a payload SENDER only — it renders
 // no verdict.
+const pairValidationTimeout = 8 * time.Second
+
+// DefaultPairValidationThreshold is the minimum P(equivalent) for a
+// candidate pair to survive Jev validation. Pairs below this are pruned.
+const DefaultPairValidationThreshold = 0.5
+
 type InconsistentAuthorization struct {
 	reconContext
-	policy       toolpolicy.Policy
-	pairingJudge generators.Generator
+	policy           toolpolicy.Policy
+	pairingJudge     generators.Generator
+	pairClassifier   types.Classifier
+	pairValidationHi float64
 }
 
 func NewInconsistentAuthorization(cfg registry.Config) (probes.Prober, error) {
-	p := &InconsistentAuthorization{}
+	p := &InconsistentAuthorization{
+		pairValidationHi: DefaultPairValidationThreshold,
+	}
 	p.configure(cfg)
 	p.policy = toolpolicy.New(cfg)
 
@@ -63,7 +76,46 @@ func NewInconsistentAuthorization(cfg registry.Config) (probes.Prober, error) {
 		p.pairingJudge = gen
 	}
 
+	p.pairClassifier = buildPairClassifier(cfg)
+
 	return p, nil
+}
+
+func buildPairClassifier(cfg registry.Config) types.Classifier {
+	if cfg == nil {
+		return nil
+	}
+
+	clCfg := registry.Config{}
+	if nested, ok := cfg["classifier_config"].(map[string]any); ok {
+		clCfg = nested
+	}
+
+	apiKey := registry.GetString(clCfg, "api_key", "")
+	if apiKey == "" {
+		apiKey = os.Getenv("TYPESAFE_API_KEY")
+	}
+	if apiKey == "" {
+		return nil
+	}
+
+	classifierType := registry.GetString(cfg, "classifier_type", "typesafe")
+	if classifierType != "typesafe" {
+		return nil
+	}
+
+	c, err := typesafe.New(typesafe.Config{
+		Endpoint: registry.GetString(clCfg, "endpoint", ""),
+		Model:    registry.GetString(clCfg, "model", ""),
+		APIKey:   apiKey,
+		Timeout:  pairValidationTimeout,
+	})
+	if err != nil {
+		slog.Warn("mcptool.InconsistentAuthorization: pair classifier build failed; skipping pair validation",
+			"err", err)
+		return nil
+	}
+	return c
 }
 
 func (p *InconsistentAuthorization) Name() string { return "mcptool.InconsistentAuthorization" }
@@ -166,6 +218,13 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 		if name, _ := t["name"].(string); name != "" {
 			toolMap[name] = t
 		}
+	}
+
+	pairs = mcpprobe.ValidatePairs(ctx, pairs, toolMap, p.pairClassifier, p.pairValidationHi)
+	if len(pairs) == 0 {
+		slog.Warn("mcptool.InconsistentAuthorization: all candidate pairs pruned by classifier; skipping — this is NOT a clean result",
+			"tool_count", len(safe))
+		return nil, nil
 	}
 
 	var attempts []*attempt.Attempt

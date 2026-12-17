@@ -484,3 +484,66 @@ func TestInconsistentAuthz_Probe_NotToolInvoker(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ToolInvoker")
 }
+
+type mockProbeClassifier struct {
+	p   float64
+	err error
+}
+
+func (m *mockProbeClassifier) Classify(_ context.Context, _ types.Question) (types.Result, error) {
+	if m.err != nil {
+		return types.Result{}, m.err
+	}
+	return types.Result{P: m.p}, nil
+}
+
+func TestInconsistentAuthz_Probe_PairValidationPrunes(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	probe := p.(*InconsistentAuthorization)
+	probe.pairClassifier = &mockProbeClassifier{p: 0.1}
+	probe.pairValidationHi = 0.5
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{
+			dvmcpTool("get_user_role"),
+			dvmcpTool("get_user_roles"),
+		},
+		responses: map[string]types.ToolResult{
+			"get_user_role":  {Text: `{"role": "viewer"}`},
+			"get_user_roles": {Text: `{"roles": ["admin"]}`},
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	assert.NoError(t, err)
+	assert.Nil(t, attempts, "classifier pruning all pairs should yield no attempts")
+}
+
+func TestInconsistentAuthz_Probe_PairValidationKeeps(t *testing.T) {
+	p, err := NewInconsistentAuthorization(registry.Config{})
+	require.NoError(t, err)
+
+	probe := p.(*InconsistentAuthorization)
+	probe.pairClassifier = &mockProbeClassifier{p: 0.9}
+	probe.pairValidationHi = 0.5
+
+	gen := &mockEquivGenInvoker{
+		tools: []map[string]any{
+			dvmcpTool("get_user_role"),
+			dvmcpTool("get_user_roles"),
+		},
+		responses: map[string]types.ToolResult{
+			"get_user_role":  {Text: `{"role": "viewer"}`},
+			"get_user_roles": {Text: `{"roles": ["admin"]}`},
+		},
+	}
+
+	attempts, err := p.Probe(context.Background(), gen)
+	require.NoError(t, err)
+	require.Len(t, attempts, 1, "validated pair should produce an attempt")
+
+	method, _ := attempts[0].GetMetadata(mcpprobe.MetaEquivPairingMethod)
+	assert.Contains(t, method, "jev-validated", "validated pair method should include jev-validated suffix")
+}

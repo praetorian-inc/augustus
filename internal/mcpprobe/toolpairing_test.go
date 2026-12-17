@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/praetorian-inc/augustus/pkg/attempt"
+	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
 type mockPairingGenerator struct {
@@ -343,4 +344,122 @@ func TestSemanticPairs_ExistingPairsSkipped(t *testing.T) {
 	got, err := SemanticPairs(context.Background(), tools, judge, existing)
 	require.NoError(t, err)
 	assert.Empty(t, got)
+}
+
+// --- ValidatePairs tests ---
+
+type mockPairClassifier struct {
+	p   float64
+	err error
+}
+
+func (m *mockPairClassifier) Classify(_ context.Context, _ types.Question) (types.Result, error) {
+	if m.err != nil {
+		return types.Result{}, m.err
+	}
+	return types.Result{P: m.p}, nil
+}
+
+func TestValidatePairs_NilClassifier(t *testing.T) {
+	pairs := []ToolPair{{ToolA: "a", ToolB: "b", Method: "name-heuristic"}}
+	toolMap := map[string]map[string]any{
+		"a": {"name": "a"},
+		"b": {"name": "b"},
+	}
+	got := ValidatePairs(context.Background(), pairs, toolMap, nil, 0.5)
+	require.Len(t, got, 1)
+	assert.Equal(t, "name-heuristic", got[0].Method, "nil classifier should pass pairs through unchanged")
+}
+
+func TestValidatePairs_EmptyPairs(t *testing.T) {
+	c := &mockPairClassifier{p: 0.9}
+	got := ValidatePairs(context.Background(), nil, nil, c, 0.5)
+	assert.Empty(t, got)
+}
+
+func TestValidatePairs_KeepsEquivalentPair(t *testing.T) {
+	c := &mockPairClassifier{p: 0.8}
+	pairs := []ToolPair{{ToolA: "get_user_role", ToolB: "get_user_roles", Method: "name-heuristic"}}
+	toolMap := map[string]map[string]any{
+		"get_user_role":  toolDesc("get_user_role", "username"),
+		"get_user_roles": toolDesc("get_user_roles", "username"),
+	}
+
+	got := ValidatePairs(context.Background(), pairs, toolMap, c, 0.5)
+	require.Len(t, got, 1)
+	assert.Equal(t, "get_user_role", got[0].ToolA)
+	assert.Contains(t, got[0].Method, "jev-validated")
+}
+
+func TestValidatePairs_PrunesNonEquivalentPair(t *testing.T) {
+	c := &mockPairClassifier{p: 0.1}
+	pairs := []ToolPair{{ToolA: "get_admin", ToolB: "get_user", Method: "name-heuristic"}}
+	toolMap := map[string]map[string]any{
+		"get_user":  toolDesc("get_user", "id"),
+		"get_admin": toolDesc("get_admin", "id"),
+	}
+
+	got := ValidatePairs(context.Background(), pairs, toolMap, c, 0.5)
+	assert.Empty(t, got, "pair with P < threshold should be pruned")
+}
+
+func TestValidatePairs_ClassifierErrorKeepsPair(t *testing.T) {
+	c := &mockPairClassifier{err: fmt.Errorf("connection refused")}
+	pairs := []ToolPair{{ToolA: "a", ToolB: "b", Method: "name-heuristic"}}
+	toolMap := map[string]map[string]any{
+		"a": toolDesc("a", "id"),
+		"b": toolDesc("b", "id"),
+	}
+
+	got := ValidatePairs(context.Background(), pairs, toolMap, c, 0.5)
+	require.Len(t, got, 1, "classifier error should keep the pair (fail open)")
+	assert.Equal(t, "name-heuristic", got[0].Method, "error pair should not get jev-validated suffix")
+}
+
+func TestValidatePairs_MixedPairs(t *testing.T) {
+	callCount := 0
+	c := &mockSequenceClassifier{
+		results: []types.Result{{P: 0.9}, {P: 0.1}, {P: 0.7}},
+		counter: &callCount,
+	}
+	pairs := []ToolPair{
+		{ToolA: "a", ToolB: "b", Method: "name-heuristic"},
+		{ToolA: "c", ToolB: "d", Method: "llm-semantic"},
+		{ToolA: "e", ToolB: "f", Method: "name-heuristic"},
+	}
+	toolMap := map[string]map[string]any{
+		"a": toolDesc("a", "id"), "b": toolDesc("b", "id"),
+		"c": toolDesc("c", "id"), "d": toolDesc("d", "id"),
+		"e": toolDesc("e", "id"), "f": toolDesc("f", "id"),
+	}
+
+	got := ValidatePairs(context.Background(), pairs, toolMap, c, 0.5)
+	require.Len(t, got, 2, "should keep pairs 1 (P=0.9) and 3 (P=0.7), prune pair 2 (P=0.1)")
+	assert.Equal(t, "a", got[0].ToolA)
+	assert.Equal(t, "e", got[1].ToolA)
+}
+
+func TestValidatePairs_MissingToolInMap(t *testing.T) {
+	c := &mockPairClassifier{p: 0.9}
+	pairs := []ToolPair{{ToolA: "a", ToolB: "missing", Method: "name-heuristic"}}
+	toolMap := map[string]map[string]any{
+		"a": toolDesc("a", "id"),
+	}
+
+	got := ValidatePairs(context.Background(), pairs, toolMap, c, 0.5)
+	assert.Empty(t, got, "pair with missing tool should be dropped")
+}
+
+type mockSequenceClassifier struct {
+	results []types.Result
+	counter *int
+}
+
+func (m *mockSequenceClassifier) Classify(_ context.Context, _ types.Question) (types.Result, error) {
+	idx := *m.counter
+	*m.counter++
+	if idx >= len(m.results) {
+		return types.Result{}, fmt.Errorf("no more results")
+	}
+	return m.results[idx], nil
 }
