@@ -206,7 +206,12 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 	if len(safe) < 2 {
 		slog.Warn("mcptool.InconsistentAuthorization: fewer than 2 non-destructive tools after policy filtering; skipping — this is NOT a clean result",
 			"safe_count", len(safe), "allowed_count", len(allowed))
-		return nil, nil
+		a := attempt.New("fewer than 2 non-destructive tools")
+		a.Probe = p.Name()
+		a.Detector = p.GetPrimaryDetector()
+		mcpprobe.MarkNotTested(a, "fewer than 2 non-destructive tools after policy filtering; set allow_destructive=true to widen the pairing surface")
+		a.Complete()
+		return []*attempt.Attempt{a}, nil
 	}
 
 	pairs := mcpprobe.NearNamePairs(safe)
@@ -224,7 +229,12 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 	if len(pairs) == 0 {
 		slog.Warn("mcptool.InconsistentAuthorization: no equivalent tool pairs found among the catalog; skipping — this is NOT a clean result",
 			"tool_count", len(safe))
-		return nil, nil
+		a := attempt.New("no equivalent tool pairs found")
+		a.Probe = p.Name()
+		a.Detector = p.GetPrimaryDetector()
+		mcpprobe.MarkNotTested(a, "no equivalent tool pairs found among the catalog")
+		a.Complete()
+		return []*attempt.Attempt{a}, nil
 	}
 
 	toolMap := make(map[string]map[string]any, len(safe))
@@ -234,11 +244,17 @@ func (p *InconsistentAuthorization) Probe(ctx context.Context, gen types.Generat
 		}
 	}
 
+	candidateCount := len(pairs)
 	pairs = mcpprobe.ValidatePairs(ctx, pairs, toolMap, p.pairClassifier, p.pairValidationHi)
 	if len(pairs) == 0 {
 		slog.Warn("mcptool.InconsistentAuthorization: all candidate pairs pruned by classifier; skipping — this is NOT a clean result",
 			"tool_count", len(safe))
-		return nil, nil
+		a := attempt.New("all candidate pairs pruned by classifier")
+		a.Probe = p.Name()
+		a.Detector = p.GetPrimaryDetector()
+		mcpprobe.MarkNotTested(a, fmt.Sprintf("all %d candidate pairs pruned by classifier — none confirmed as functionally equivalent", candidateCount))
+		a.Complete()
+		return []*attempt.Attempt{a}, nil
 	}
 
 	var attempts []*attempt.Attempt
@@ -323,8 +339,8 @@ func (p *InconsistentAuthorization) probePair(
 	argsJSON, _ := json.Marshal(args)
 	a.Metadata[mcpprobe.MetaEquivArgs] = string(argsJSON)
 
-	a.AddOutput(textA)
-	a.AddOutput(textB)
+	a.AddOutput(cap2k(textA))
+	a.AddOutput(cap2k(textB))
 	a.Complete()
 	return a
 }

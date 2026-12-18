@@ -15,6 +15,14 @@ import (
 	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
+func newAuthzDetector(t *testing.T) *InconsistentAuthorizationDetector {
+	t.Helper()
+	t.Setenv("TYPESAFE_API_KEY", "")
+	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
+	require.NoError(t, err)
+	return d.(*InconsistentAuthorizationDetector)
+}
+
 type mockAuthzClassifier struct {
 	p   float64
 	err error
@@ -41,8 +49,7 @@ func makeEquivAttempt(toolA, toolB, respA, respB string) *attempt.Attempt {
 }
 
 func TestInconsistentAuthzDetector_IdenticalResponses(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("get_user_role", "get_user_roles",
 		`{"role": "viewer"}`, `{"role": "viewer"}`)
@@ -53,8 +60,7 @@ func TestInconsistentAuthzDetector_IdenticalResponses(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_DifferentResponses_NoClassifier(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("get_user_role", "get_user_roles",
 		`{"role": "viewer"}`, `{"roles": ["admin", "superuser"]}`)
@@ -190,8 +196,7 @@ func TestInconsistentAuthzDetector_TruncatedIdenticalWithClassifier(t *testing.T
 }
 
 func TestInconsistentAuthzDetector_MissingMetadata(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := attempt.New("test")
 	a.AddOutput("response")
@@ -202,8 +207,7 @@ func TestInconsistentAuthzDetector_MissingMetadata(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_OneEmptyResponse(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("tool_a", "tool_b", "", `{"data": "some"}`)
 
@@ -215,8 +219,7 @@ func TestInconsistentAuthzDetector_OneEmptyResponse(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_BothEmptyResponses(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("tool_a", "tool_b", "", "")
 
@@ -228,8 +231,7 @@ func TestInconsistentAuthzDetector_BothEmptyResponses(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_NormalizeWhitespace(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("tool_a", "tool_b",
 		`{"role":  "viewer"}`, `{"role": "viewer"}`)
@@ -240,8 +242,7 @@ func TestInconsistentAuthzDetector_NormalizeWhitespace(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_ToolNameMasking(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
 	a := makeEquivAttempt("get_user_role", "get_user_roles",
 		`tool: get_user_role, result: viewer`, `tool: get_user_roles, result: viewer`)
@@ -252,10 +253,9 @@ func TestInconsistentAuthzDetector_ToolNameMasking(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_TruncatedToolNameOnly(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
+	d := newAuthzDetector(t)
 
-	padding := strings.Repeat("x", 4000)
+	padding := strings.Repeat("x", 4200)
 	respA := fmt.Sprintf("tool: get_user_role, data: %s, role: viewer", padding)
 	respB := fmt.Sprintf("tool: get_user_roles, data: %s, role: admin", padding)
 
@@ -291,9 +291,7 @@ func TestInconsistentAuthzDetector_UnknownClassifierType(t *testing.T) {
 }
 
 func TestInconsistentAuthzDetector_Name(t *testing.T) {
-	d, err := NewInconsistentAuthorizationDetector(registry.Config{})
-	require.NoError(t, err)
-	det := d.(*InconsistentAuthorizationDetector)
+	det := newAuthzDetector(t)
 	assert.Equal(t, "mcptool.InconsistentAuthorization", det.Name())
 	assert.NotEmpty(t, det.Description())
 }

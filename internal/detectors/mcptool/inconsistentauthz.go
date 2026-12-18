@@ -84,6 +84,9 @@ func NewInconsistentAuthorizationDetector(cfg registry.Config) (detectors.Detect
 	d.classifier = c
 	d.hi = registry.GetFloat64(clCfg, "hi", types.DefaultClassifierHi)
 	d.lo = registry.GetFloat64(clCfg, "lo", types.DefaultClassifierLo)
+	if d.lo <= 0 || d.hi < d.lo || d.hi > 1 {
+		return nil, fmt.Errorf("classifier thresholds must satisfy 0 < lo <= hi <= 1, got hi=%v lo=%v", d.hi, d.lo)
+	}
 	return d, nil
 }
 

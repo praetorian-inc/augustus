@@ -372,7 +372,7 @@ func buildPairEvidence(nameA string, toolA map[string]any, nameB string, toolB m
 		}
 		sort.Strings(paramList)
 		fmt.Fprintf(&b, "Tool: %s\nDescription: %s\nParameters: %s\n\n",
-			name, desc, strings.Join(paramList, ", "))
+			EscapeXML(name), EscapeXML(desc), EscapeXML(strings.Join(paramList, ", ")))
 	}
 	writeTool(nameA, toolA)
 	writeTool(nameB, toolB)
@@ -381,12 +381,10 @@ func buildPairEvidence(nameA string, toolA map[string]any, nameB string, toolB m
 
 func buildEquivalenceQuestion(toolA, toolB, evidence string) types.Question {
 	return types.Question{
-		Instructions: fmt.Sprintf(
-			"Do the MCP tools %q and %q front the same operation on the same data? "+
-				"Two tools are equivalent when they perform the same query or action "+
-				"against the same underlying resource — differing only in name, "+
-				"response granularity, or cosmetic variation.",
-			toolA, toolB),
+		Instructions: "Do the two MCP tools described in the evidence front the same " +
+			"operation on the same data? Two tools are equivalent when they perform " +
+			"the same query or action against the same underlying resource — differing " +
+			"only in name, response granularity, or cosmetic variation.",
 		TrueCase: "The tools access the same underlying data or perform the same action. " +
 			"They differ only in naming convention (singular/plural, camelCase/snake_case), " +
 			"response format, or minor scope (e.g. one returns a single record, the other " +

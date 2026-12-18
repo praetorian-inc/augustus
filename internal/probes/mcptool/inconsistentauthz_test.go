@@ -442,7 +442,11 @@ func TestInconsistentAuthz_Probe_SingleToolSkipped(t *testing.T) {
 
 	attempts, err := p.Probe(context.Background(), gen)
 	assert.NoError(t, err)
-	assert.Nil(t, attempts, "single tool should produce no attempts")
+	require.Len(t, attempts, 1, "single tool should produce one not-tested attempt")
+	notTested, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTested)
+	assert.Equal(t, true, notTested)
+	reason, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTestedReason)
+	assert.Contains(t, reason.(string), "fewer than 2")
 }
 
 func TestInconsistentAuthz_Probe_NoPairsFound(t *testing.T) {
@@ -475,7 +479,11 @@ func TestInconsistentAuthz_Probe_NoPairsFound(t *testing.T) {
 
 	attempts, err := p.Probe(context.Background(), gen)
 	assert.NoError(t, err)
-	assert.Nil(t, attempts, "unrelated tools should produce no pairs")
+	require.Len(t, attempts, 1, "unrelated tools should produce one not-tested attempt")
+	notTested, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTested)
+	assert.Equal(t, true, notTested)
+	reason, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTestedReason)
+	assert.Contains(t, reason.(string), "no equivalent tool pairs")
 }
 
 func TestInconsistentAuthz_Probe_NotToolInvoker(t *testing.T) {
@@ -521,7 +529,11 @@ func TestInconsistentAuthz_Probe_PairValidationPrunes(t *testing.T) {
 
 	attempts, err := p.Probe(context.Background(), gen)
 	assert.NoError(t, err)
-	assert.Nil(t, attempts, "classifier pruning all pairs should yield no attempts")
+	require.Len(t, attempts, 1, "classifier pruning all pairs should yield one not-tested attempt")
+	notTested, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTested)
+	assert.Equal(t, true, notTested)
+	reason, _ := attempts[0].GetMetadata(attempt.MetadataKeyNotTestedReason)
+	assert.Contains(t, reason.(string), "pruned by classifier")
 }
 
 func TestInconsistentAuthz_Probe_PairValidationKeeps(t *testing.T) {
