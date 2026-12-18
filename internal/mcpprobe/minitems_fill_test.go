@@ -12,11 +12,6 @@ import (
 // required fields, and a minimum too large to fill.
 const minItemsSchema = `{"type":"object","required":["ids","blobs","pairs","big"],"properties":{"ids":{"type":"array","minItems":2,"items":{"type":"integer"}},"blobs":{"type":"array","minItems":1,"items":{"type":"object"}},"pairs":{"type":"array","minItems":2,"items":{"type":"object","additionalProperties":false,"required":["k"],"properties":{"k":{"type":"string"}}}},"big":{"type":"array","minItems":1000000,"items":{"type":"string"}}}}`
 
-func mustBuild(sig toolsig.Signature, c toolsig.Chain) *toolsig.Call {
-	call, _ := sig.Build(c)
-	return call
-}
-
 func TestFiller_MinItemsArrays(t *testing.T) {
 	sigs, err := toolsig.Signatures("t", json.RawMessage(minItemsSchema))
 	if err != nil || len(sigs) != 1 {
