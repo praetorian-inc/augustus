@@ -40,6 +40,10 @@ type paramInfo struct {
 	path     toolsig.Path
 	typ      string
 	required bool
+	// items and minItems describe an array parameter's elements, so a
+	// placeholder meets the declared minimum length.
+	items    string
+	minItems int
 	// candidates are plausible VALID values for this parameter, in preference
 	// order: JSON-schema "enum" first, then values mined from the tool
 	// description. They matter because a sink is often gated behind a
@@ -244,7 +248,12 @@ func placeholderValue(p paramInfo) any {
 	case "boolean":
 		return true
 	case "array":
-		return []any{}
+		arr, ok := toolsig.PlaceholderArray(toolsig.Param{Items: p.items, MinItems: p.minItems},
+			func(t string) any { return placeholderValue(paramInfo{typ: t}) })
+		if !ok {
+			return nil // minimum above toolsig.MaxFillItems: leave it unresolved
+		}
+		return arr
 	case "object":
 		return map[string]any{}
 	default:
@@ -329,7 +338,9 @@ func (ts toolSig) discoverValues(ctx context.Context, inv types.ToolInvoker, too
 	call, _ := ts.sig.Build(ts.chain())
 	target := ts.params[missing]
 	if _, ok := call.Get(target.path); !ok {
-		call.Set(target.path, benignValue(target))
+		if v := benignValue(target); v != nil {
+			call.Set(target.path, v)
+		}
 	}
 
 	// Values we are about to send are excluded from mining: a rejection message

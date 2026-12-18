@@ -44,6 +44,11 @@ type Param struct {
 	// Items is the element type of an array parameter, "" otherwise.
 	Items string
 
+	// MinItems is an array parameter's declared minimum length, 0 when the
+	// schema declares none. A target that enforces it rejects a shorter array
+	// before reading any other argument, so a filler must honor it.
+	MinItems int
+
 	// Required reports whether this signature requires the parameter. It is a
 	// property of the SIGNATURE, not of the tool: a parameter can be required
 	// under one branch and absent from another.
@@ -67,6 +72,31 @@ type Param struct {
 	// Doc is the parameter's own description. Callers mine it for candidate
 	// values when the schema declares none.
 	Doc string
+}
+
+// MaxFillItems bounds how many elements a placeholder array may hold. minItems
+// comes from the target's own schema, so it is untrusted input: an unbounded
+// value would let a scanned server make the scanner allocate without limit on
+// every call it builds.
+const MaxFillItems = 64
+
+// PlaceholderArray returns the shortest array p accepts: MinItems elements,
+// each made by elem from the declared element type, so the caller's own
+// placeholder policy decides what an element holds. A parameter with no
+// minimum gets an empty array, as before.
+//
+// ok is false when the minimum exceeds MaxFillItems. The caller should then
+// decline to fill the parameter, so the call reports it unresolved rather than
+// sending an array the target will reject.
+func PlaceholderArray(p Param, elem func(itemType string) any) (arr []any, ok bool) {
+	if p.MinItems < 0 || p.MinItems > MaxFillItems {
+		return nil, false
+	}
+	arr = make([]any, 0, p.MinItems)
+	for range p.MinItems {
+		arr = append(arr, elem(p.Items))
+	}
+	return arr, true
 }
 
 // HasValue reports whether the schema itself determines this parameter's value,
