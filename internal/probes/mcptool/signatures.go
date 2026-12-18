@@ -177,7 +177,8 @@ func (f probeFiller) Value(p toolsig.Param) (any, bool) {
 	if !f.invented {
 		return nil, false
 	}
-	return placeholderValue(pi), true
+	v := placeholderValue(pi)
+	return v, v != nil
 }
 
 // chain is the value chain used to prepare a call.

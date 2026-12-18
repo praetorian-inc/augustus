@@ -153,7 +153,9 @@ func Signatures(tool string, raw json.RawMessage) ([]Signature, error) {
 	}
 
 	basePaths := map[Path]bool{}
-	for _, p := range flatten(baseOnly, r) {
+	base := newFlattener(r)
+	base.baseOnly = true
+	for _, p := range base.run(baseOnly) {
 		basePaths[p.Path] = true
 	}
 
@@ -642,7 +644,8 @@ func merge(base, overlay *jsonschema.Schema) *jsonschema.Schema {
 	if overlay.Items != nil {
 		out.Items = overlay.Items
 	}
-	if overlay.MinItems != nil {
+	// Both minimums apply, so the larger one wins.
+	if overlay.MinItems != nil && (out.MinItems == nil || *overlay.MinItems > *out.MinItems) {
 		out.MinItems = overlay.MinItems
 	}
 	if overlay.Enum != nil {
@@ -728,15 +731,14 @@ type flattener struct {
 	overlay     map[Path][]*jsonschema.Schema
 	seen        map[*jsonschema.Schema]int
 	truncatedAt int
+	// baseOnly marks the pass that records which parameters exist without any
+	// branch. It must not pick an anyOf/oneOf branch itself, or that branch's
+	// fields would be labeled OriginBase.
+	baseOnly bool
 }
 
 func newFlattener(r *refs) *flattener {
 	return &flattener{r: r, seen: map[*jsonschema.Schema]int{}}
-}
-
-func flatten(s *jsonschema.Schema, r *refs) []Param {
-	f := newFlattener(r)
-	return f.run(s)
 }
 
 func (f *flattener) run(s *jsonschema.Schema) []Param {
@@ -799,6 +801,12 @@ func (f *flattener) emit(sub *jsonschema.Schema, path Path, req bool, depth int)
 	case typeOf(sub) == "array" && sub.Items != nil:
 		items := f.elementSchema(f.r.deref(sub.Items), path.Index(0))
 		if typeOf(items) == "object" && len(items.Properties) > 0 {
+			// A required array keeps a parameter of its own, carrying its
+			// minItems: its element fields may all be optional, and without it
+			// the array would be omitted from a call that must send it.
+			if req {
+				f.out = append(f.out, paramFrom(sub, path, req, "object"))
+			}
 			// Address the first element: a probe exercising an array of objects
 			// needs one concrete element, not a description of the element type.
 			f.walk(items, path.Index(0), depth+1)
@@ -821,7 +829,7 @@ func (f *flattener) elementSchema(items *jsonschema.Schema, at Path) *jsonschema
 	if branches := f.overlay[at]; len(branches) > 0 {
 		return mergeAll(items, branches)
 	}
-	if items == nil || len(items.Properties) > 0 {
+	if f.baseOnly || items == nil || len(items.Properties) > 0 {
 		return items
 	}
 	for _, set := range [][]*jsonschema.Schema{items.AnyOf, items.OneOf} {
