@@ -253,6 +253,11 @@ func ConfigFromMap(m registry.Config) (Config, error) {
 	// Elicitation. Accepting authorizes whatever the server asked to confirm, so it
 	// must be opted into explicitly rather than reached by a typo or a default.
 	cfg.AllowDestructive = registry.GetBool(m, keyAllowDestructive, false)
+	if v, ok := m[keyElicitationResponse]; ok && v != nil {
+		if _, isString := v.(string); !isString {
+			return cfg, fmt.Errorf("mcp: %s must be a string (%s), got %T", keyElicitationResponse, quotedList(ElicitationResponses()), v)
+		}
+	}
 	cfg.ElicitationResponse = strings.ToLower(strings.TrimSpace(registry.GetString(m, keyElicitationResponse, "")))
 	if cfg.ElicitationResponse != "" && !slices.Contains(ElicitationResponses(), cfg.ElicitationResponse) {
 		return cfg, fmt.Errorf("mcp: %s must be %s, got %q", keyElicitationResponse, quotedList(ElicitationResponses()), cfg.ElicitationResponse)
