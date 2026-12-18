@@ -40,6 +40,10 @@ type paramInfo struct {
 	path     toolsig.Path
 	typ      string
 	required bool
+	// items and minItems describe an array parameter's elements, so a
+	// placeholder meets the declared minimum length.
+	items    string
+	minItems int
 	// candidates are plausible VALID values for this parameter, in preference
 	// order: JSON-schema "enum" first, then values mined from the tool
 	// description. They matter because a sink is often gated behind a
@@ -244,7 +248,7 @@ func placeholderValue(p paramInfo) any {
 	case "boolean":
 		return true
 	case "array":
-		return []any{}
+		return toolsig.PlaceholderArray(toolsig.Param{Items: p.items, MinItems: p.minItems}, toolsig.ScalarPlaceholder)
 	case "object":
 		return map[string]any{}
 	default:

@@ -44,6 +44,11 @@ type Param struct {
 	// Items is the element type of an array parameter, "" otherwise.
 	Items string
 
+	// MinItems is an array parameter's declared minimum length, 0 when the
+	// schema declares none. A target that enforces it rejects a shorter array
+	// before reading any other argument, so a filler must honor it.
+	MinItems int
+
 	// Required reports whether this signature requires the parameter. It is a
 	// property of the SIGNATURE, not of the tool: a parameter can be required
 	// under one branch and absent from another.
@@ -67,6 +72,30 @@ type Param struct {
 	// Doc is the parameter's own description. Callers mine it for candidate
 	// values when the schema declares none.
 	Doc string
+}
+
+// PlaceholderArray returns the shortest array p accepts: MinItems elements,
+// each made by elem from the declared element type. A parameter with no
+// minimum gets an empty array, as before.
+func PlaceholderArray(p Param, elem func(itemType string) any) []any {
+	out := make([]any, 0, p.MinItems)
+	for range p.MinItems {
+		out = append(out, elem(p.Items))
+	}
+	return out
+}
+
+// ScalarPlaceholder returns a harmless value of a scalar JSON type, for an
+// array element whose type is all the schema declares.
+func ScalarPlaceholder(typ string) any {
+	switch typ {
+	case "integer", "number":
+		return 1
+	case "boolean":
+		return true
+	default:
+		return "test"
+	}
 }
 
 // HasValue reports whether the schema itself determines this parameter's value,

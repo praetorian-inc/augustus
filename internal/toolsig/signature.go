@@ -611,6 +611,7 @@ func shallow(s *jsonschema.Schema) *jsonschema.Schema {
 		Required:             append([]string{}, s.Required...),
 		AdditionalProperties: s.AdditionalProperties,
 		Items:                s.Items,
+		MinItems:             s.MinItems,
 		Enum:                 s.Enum,
 		Const:                s.Const,
 		Default:              s.Default,
@@ -640,6 +641,9 @@ func merge(base, overlay *jsonschema.Schema) *jsonschema.Schema {
 	}
 	if overlay.Items != nil {
 		out.Items = overlay.Items
+	}
+	if overlay.MinItems != nil {
+		out.MinItems = overlay.MinItems
 	}
 	if overlay.Enum != nil {
 		out.Enum = overlay.Enum
@@ -793,7 +797,7 @@ func (f *flattener) emit(sub *jsonschema.Schema, path Path, req bool, depth int)
 		f.walk(sub, path, depth+1)
 
 	case typeOf(sub) == "array" && sub.Items != nil:
-		items := f.r.deref(sub.Items)
+		items := f.elementSchema(f.r.deref(sub.Items), path.Index(0))
 		if typeOf(items) == "object" && len(items.Properties) > 0 {
 			// Address the first element: a probe exercising an array of objects
 			// needs one concrete element, not a description of the element type.
@@ -805,6 +809,29 @@ func (f *flattener) emit(sub *jsonschema.Schema, path Path, req bool, depth int)
 	default:
 		f.out = append(f.out, paramFrom(sub, path, req, ""))
 	}
+}
+
+// elementSchema resolves the schema of an array's first element. A branch
+// enumeration chose at that path is applied first. Otherwise an element
+// declared only as an anyOf or oneOf of object shapes takes its first object
+// branch: without one concrete shape the array is emitted as an opaque leaf,
+// filled with an empty array, and a target enforcing minItems rejects the call
+// before reading the parameter under test.
+func (f *flattener) elementSchema(items *jsonschema.Schema, at Path) *jsonschema.Schema {
+	if branches := f.overlay[at]; len(branches) > 0 {
+		return mergeAll(items, branches)
+	}
+	if items == nil || len(items.Properties) > 0 {
+		return items
+	}
+	for _, set := range [][]*jsonschema.Schema{items.AnyOf, items.OneOf} {
+		for _, b := range set {
+			if b = f.r.deref(b); typeOf(b) == "object" && len(b.Properties) > 0 {
+				return mergeAll(items, []*jsonschema.Schema{b})
+			}
+		}
+	}
+	return items
 }
 
 func paramFrom(s *jsonschema.Schema, path Path, req bool, items string) Param {
@@ -820,6 +847,9 @@ func paramFrom(s *jsonschema.Schema, path Path, req bool, items string) Param {
 	}
 	if s.Const != nil {
 		p.Const = *s.Const
+	}
+	if s.MinItems != nil && *s.MinItems > 0 {
+		p.MinItems = *s.MinItems
 	}
 	return p
 }

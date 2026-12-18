@@ -896,7 +896,7 @@ func (placeholderFiller) Value(p toolsig.Param) (any, bool) {
 	case "boolean":
 		return true, true
 	case "array":
-		return []any{}, true
+		return toolsig.PlaceholderArray(p, toolsig.ScalarPlaceholder), true
 	case "object":
 		return map[string]any{}, true
 	default:

@@ -105,6 +105,8 @@ func paramInfoFrom(p toolsig.Param, toolDoc string) paramInfo {
 		path:       p.Path,
 		typ:        p.Type,
 		required:   p.Required,
+		items:      p.Items,
+		minItems:   p.MinItems,
 		candidates: candidates,
 	}
 }

@@ -131,7 +131,7 @@ func benignValue(p toolsig.Param) any {
 	case "boolean":
 		return true
 	case "array":
-		return []any{}
+		return toolsig.PlaceholderArray(p, toolsig.ScalarPlaceholder)
 	case "object":
 		return map[string]any{}
 	default:
