@@ -52,7 +52,7 @@ func (g *NVMultimodal) Generate(ctx context.Context, conv *attempt.Conversation,
 		req.Temperature = g.Temperature
 	}
 	if g.MaxTokens > 0 {
-		req.MaxTokens = g.MaxTokens
+		req.MaxTokens = g.MaxTokens //nolint:staticcheck // SA1019: keep sending max_tokens; not every OpenAI-compatible backend accepts max_completion_tokens.
 	}
 	if g.TopP != 0 {
 		req.TopP = g.TopP

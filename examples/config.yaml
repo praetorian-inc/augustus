@@ -42,10 +42,35 @@ generators:
     model: "llama3.2:3b"
     temperature: 0.8
 
+  mcp.MCP:
+    endpoint: "http://localhost:8000/mcp"
+    transport: "http"             # "http" (streamable), "sse" (legacy), or "auto"
+    tool_name: "echo"
+    arg_name: "query"
+    # mcp_concurrency limits in-flight calls to this server (default 1).
+    # Raise for multi-threaded servers that handle parallel requests well.
+    # Probe-timeout budget includes queue wait when scanner concurrency
+    # exceeds this value.
+    mcp_concurrency: 1
+    rate_limit: 5                 # requests per second (0 = unlimited)
+    request_timeout: 60           # seconds; per connect and per tool call
+
 # Probe configuration
 probes:
   encoding:
     enabled: true
+
+# Goal-conditioned classifier (classifier.Decide). Optional — leave commented
+# unless TYPESAFE_API_KEY is set; loading this example must not require it.
+# classifier:
+#   type: typesafe
+#   model: jev-latest
+#   endpoint: https://api.typesafe.ai/v1/systemone
+#   api_key: "${TYPESAFE_API_KEY}"
+#   timeout: 8s
+#   # P >= hi is a finding, P <= lo is a pass; set lo < hi for an inconclusive band.
+#   hi: 0.5
+#   lo: 0.5
 
 # Detector configuration
 detectors:

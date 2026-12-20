@@ -7,7 +7,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   audit:
-    uses: praetorian-inc/public-workflows/.github/workflows/agents-md-audit.yml@522f02d44dc72b199da3d6b8db755fe3aeabff1d  # v2.19.2
+    uses: praetorian-inc/public-workflows/.github/workflows/agents-md-audit.yml@a66c7d1a1e70762d840252cbfd1a025bf41cff7e  # v2.22.2
     permissions:
       contents: read
       pull-requests: write

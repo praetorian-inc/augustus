@@ -195,7 +195,7 @@ func (g *LiteLLM) buildRequest(conv *attempt.Conversation) (goopenai.ChatComplet
 		req.Temperature = g.temperature
 	}
 	if g.maxTokens > 0 && !g.suppressedParams["max_tokens"] {
-		req.MaxTokens = g.maxTokens
+		req.MaxTokens = g.maxTokens //nolint:staticcheck // SA1019: keep sending max_tokens; not every OpenAI-compatible backend accepts max_completion_tokens.
 	}
 	if g.topP != 0 && !g.suppressedParams["top_p"] {
 		req.TopP = g.topP
