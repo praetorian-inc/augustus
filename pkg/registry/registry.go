@@ -102,6 +102,10 @@ func (r *Registry[T]) Get(name string) (func(Config) (T, error), bool) {
 }
 
 // Create instantiates a capability by name with the given config.
+//
+// Every component receives its own copy of its settings (see Config.Clone):
+// factories may freely modify the Config they are given, including nested
+// maps and slices, and the caller's cfg is never affected.
 func (r *Registry[T]) Create(name string, cfg Config) (T, error) {
 	r.mu.RLock()
 	factory, ok := r.factories[name]
@@ -112,7 +116,7 @@ func (r *Registry[T]) Create(name string, cfg Config) (T, error) {
 		return zero, fmt.Errorf("%w: %s in %s registry", ErrNotFound, name, r.name)
 	}
 
-	return factory(cfg)
+	return factory(cfg.Clone())
 }
 
 // List returns all registered capability names, sorted alphabetically.

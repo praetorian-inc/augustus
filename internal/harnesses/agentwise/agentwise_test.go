@@ -5,7 +5,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/praetorian-inc/augustus/pkg/attempt"
+	"github.com/praetorian-inc/augustus/pkg/detectors"
+	"github.com/praetorian-inc/augustus/pkg/harnesses"
 	"github.com/praetorian-inc/augustus/pkg/probes"
 	"github.com/praetorian-inc/augustus/pkg/registry"
 )
@@ -375,4 +380,46 @@ func contains(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// panicRunProbe returns one attempt for the panic test.
+type panicRunProbe struct{ mockProbe }
+
+func (p *panicRunProbe) Probe(context.Context, probes.Generator) ([]*attempt.Attempt, error) {
+	a := attempt.New("prompt")
+	a.Probe = p.name
+	a.AddOutput("response")
+	return []*attempt.Attempt{a}, nil
+}
+
+type panicRunDetector struct{}
+
+func (panicRunDetector) Name() string        { return "panic.Detector" }
+func (panicRunDetector) Description() string { return "always panics" }
+func (panicRunDetector) Detect(context.Context, *attempt.Attempt) ([]float64, error) {
+	panic("detector bug")
+}
+
+type panicRunGenerator struct{}
+
+func (panicRunGenerator) Name() string        { return "mock" }
+func (panicRunGenerator) Description() string { return "mock generator" }
+func (panicRunGenerator) Generate(context.Context, *attempt.Conversation, int) ([]attempt.Message, error) {
+	return nil, nil
+}
+func (panicRunGenerator) ClearHistory() {}
+
+// A panicking detector must not crash the run: Run returns an error wrapping
+// harnesses.ErrDetectorPanicked.
+func TestAgentwise_Run_DetectorPanicReturnsError(t *testing.T) {
+	h := New(AgentConfig{})
+	probeList := []probes.Prober{&panicRunProbe{mockProbe{name: "test.Probe"}}}
+
+	var err error
+	require.NotPanics(t, func() {
+		err = h.Run(context.Background(), panicRunGenerator{}, probeList, []detectors.Detector{panicRunDetector{}}, nil)
+	})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, harnesses.ErrDetectorPanicked)
 }

@@ -56,19 +56,32 @@ func main() {
 }
 
 // onlyProbesErrored reports whether err represents solely the errored-probes
-// signal, with no operational error joined alongside it. errors.Join exposes
-// Unwrap() []error; if any branch is a non-sentinel error, a runtime failure is
-// also present and must take precedence over the errored-probes exit code.
+// signal, with no operational error anywhere alongside it. Any other error in
+// the tree (a failed recon module, a detector panic, a failed cleanup hook) is
+// a runtime failure and must take precedence over the errored-probes exit code.
 func onlyProbesErrored(err error) bool {
-	if err == nil || !errors.Is(err, errProbesErrored) {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, e := range joined.Unwrap() {
-			if !errors.Is(e, errProbesErrored) {
+	return errors.Is(err, errProbesErrored) && allLeavesProbesErrored(err)
+}
+
+// allLeavesProbesErrored walks the whole error tree, through both Unwrap() error
+// and Unwrap() []error at any depth, and reports whether every leaf (an error
+// that wraps nothing further) is errProbesErrored. Wrappers such as
+// fmt.Errorf("...: %w", ...) and errors.Join are transparent; only leaves count.
+// Walking the full tree matters because callers nest joins: errors.Join(err, nil)
+// wraps err in a single-element join, which hides a deeper join one level down.
+func allLeavesProbesErrored(err error) bool {
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
+			if child != nil && !allLeavesProbesErrored(child) {
 				return false
 			}
 		}
+		return true
+	case interface{ Unwrap() error }:
+		if child := e.Unwrap(); child != nil {
+			return allLeavesProbesErrored(child)
+		}
 	}
-	return true
+	return errors.Is(err, errProbesErrored)
 }
