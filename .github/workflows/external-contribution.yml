@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   notify:
-    uses: praetorian-inc/public-workflows/.github/workflows/external-contrib-notify.yml@a66c7d1a1e70762d840252cbfd1a025bf41cff7e  # v2.22.2
+    uses: praetorian-inc/public-workflows/.github/workflows/external-contrib-notify.yml@b9d777380baa4fdbd0cb9851774663684b2aec07  # v2.22.11
     permissions:
       contents: read
       issues: write
