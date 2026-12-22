@@ -174,7 +174,47 @@ func (c *Call) Args() map[string]any {
 	for _, p := range paths {
 		setPath(out, p, c.kv[p])
 	}
+	for _, p := range c.sig.Params {
+		if p.Type == "array" && p.Items == "object" && p.MinItems > 1 {
+			padObjectArray(out, p.Path)
+		}
+	}
 	return out
+}
+
+// padObjectArray makes every element after the first a copy of the first.
+// Only the first element of an array of objects is addressed by parameters, so
+// the rest of a minItems-length placeholder are bare objects that lack the
+// element's required fields; copying the filled first element makes each of
+// them valid.
+func padObjectArray(args map[string]any, path Path) {
+	var cur any = args
+	for _, s := range segments(string(path)) {
+		switch v := cur.(type) {
+		case map[string]any:
+			if s.isIdx {
+				return
+			}
+			cur = v[s.key]
+		case []any:
+			if !s.isIdx || s.index >= len(v) {
+				return
+			}
+			cur = v[s.index]
+		default:
+			return
+		}
+	}
+	arr, ok := cur.([]any)
+	if !ok || len(arr) < 2 {
+		return
+	}
+	if _, ok := arr[0].(map[string]any); !ok {
+		return
+	}
+	for i := 1; i < len(arr); i++ {
+		arr[i] = copyValue(arr[0])
+	}
 }
 
 // Unresolved lists required parameters that currently hold no value — neither
