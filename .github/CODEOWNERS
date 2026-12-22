@@ -1,0 +1,8 @@
+# Code owners (INF2-402). The owning team reviews every change; under the org ruleset
+# "Sensitive paths need security-codeowners", workflow, action, ownership, release and
+# infrastructure changes also need an approval from @praetorian-inc/security-codeowners.
+# Approvals are dismissed on push, so the latest commit always needs a fresh one.
+*                      @praetorian-inc/capdev-maintainers-appsec
+
+# Ownership changes: the owning team and the security fallback.
+/.github/CODEOWNERS    @praetorian-inc/capdev-maintainers-appsec @praetorian-inc/security-codeowners
