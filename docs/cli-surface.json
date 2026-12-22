@@ -531,6 +531,7 @@
         "endpoint"
       ],
       "optional": [
+        "allow_destructive",
         "api_key",
         "arg_name",
         "arguments",
@@ -538,6 +539,7 @@
         "client_name",
         "client_version",
         "disable_standalone_sse",
+        "elicitation_response",
         "headers",
         "insecure_skip_verify",
         "mcp_concurrency",

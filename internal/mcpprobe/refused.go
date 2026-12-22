@@ -3,6 +3,7 @@ package mcpprobe
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
@@ -98,9 +99,29 @@ func RecordCallFailure(a *attempt.Attempt, err error) bool {
 		a.Complete()
 		return true
 	}
+	if errors.Is(err, types.ErrConfirmationWithheld) {
+		ensureMetadata(a)
+		a.Metadata[attempt.MetadataKeyConfirmationWithheld] = withheldAction(err)
+		MarkNotTested(a, "the scanner withheld the confirmation the target asked for, so the code behind it was not exercised: "+err.Error())
+		a.AddOutput("confirmation withheld by the scanner: " + err.Error())
+		a.Complete()
+		return false
+	}
 	MarkNotTested(a, err.Error())
 	a.SetError(err)
 	return false
+}
+
+// withheldAction extracts the elicitation_response action from a withheld
+// confirmation error, or "withheld" when the message does not name one.
+func withheldAction(err error) string {
+	msg := err.Error()
+	for _, action := range []string{"decline", "cancel"} {
+		if strings.Contains(msg, `elicitation_response "`+action+`"`) {
+			return action
+		}
+	}
+	return "withheld"
 }
 
 // MarkNotTested records that an attempt never reached the point of testing
