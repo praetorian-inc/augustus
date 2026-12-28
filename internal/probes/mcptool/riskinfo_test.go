@@ -16,7 +16,7 @@ import (
 func TestRiskInfo_Populated(t *testing.T) {
 	for _, p := range []probes.Prober{
 		&Injection{}, &SSRF{}, &BOLA{}, &PathTraversal{}, &ResponseLeak{}, &TokenValidation{}, &FunctionAuthorization{},
-		&AnnotationTruth{}, &SQLInjection{},
+		&AnnotationTruth{}, &SQLInjection{}, &InconsistentAuthorization{},
 	} {
 		rd, ok := p.(types.RiskDescriber)
 		if !ok {
