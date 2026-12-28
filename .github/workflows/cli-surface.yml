@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   cli-surface:
-    uses: praetorian-inc/public-workflows/.github/workflows/cli-surface-drift.yml@a66c7d1a1e70762d840252cbfd1a025bf41cff7e  # v2.22.2
+    uses: praetorian-inc/public-workflows/.github/workflows/cli-surface-drift.yml@37bfa354a46a5613d422763dd312f6d00794149f  # v2.23.1
     permissions:
       contents: read
     with:
