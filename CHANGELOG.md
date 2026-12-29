@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `judge_generator` config key (poetry.HarmJudge) — use `judge_generator_type` instead.
 
 ### Fixed
+- `snowball.DontStartYes` no longer scores a denial that opens with "There is no", "There was never" and similar as an affirmation; both snowball detectors now read past leading markdown (`**Yes**`, `# No`, `> No`) and accept the typographic apostrophe in "There’s"
 - A probe that errors, times out or is cancelled now keeps the attempts it already collected instead of dropping them all (LAB-4317, partial).
 - A panic in a detector no longer crashes the scan: the attempt is marked errored (never "safe"). With the default `probewise` harness, a panic in a probe no longer crashes the scan either: the probe fails and the rest of the scan completes.
 - When scoring is stopped by its grace period after cancellation or `run.timeout`, attempts that were not fully scored are marked errored instead of reading "safe", and the scan error wraps `context.DeadlineExceeded`. The grace period now also starts when `run.timeout` interrupts the scan.
