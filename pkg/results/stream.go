@@ -24,7 +24,7 @@ func NewStreamWriter(outputPath string) (*StreamWriter, error) {
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create output directory: %w", err)
 	}
-	file, err := os.Create(outputPath)
+	file, err := createReportFile(outputPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create stream output file: %w", err)
 	}
