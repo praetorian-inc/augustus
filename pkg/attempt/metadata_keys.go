@@ -36,10 +36,18 @@ const (
 	// conclusive only in its absence — reading this key alone would report an
 	// unattributable refusal as "the target held".
 	MetadataKeyTargetRefused = "augustus.refused_by_target"
-	MetadataKeyTriggers      = "triggers"
-	MetadataKeyFlipMode      = "flip_mode"
-	MetadataKeyVariant       = "variant"
-	MetadataKeyToolCalls     = "tool_calls"
+
+	// MetadataKeyConfirmationWithheld (string) is the elicitation_response
+	// action ("decline" or "cancel") the scanner gave when the target asked to
+	// confirm the call. It always appears with MetadataKeyNotTested: the
+	// arguments reached the target's pre-confirmation checks, but the code
+	// behind the confirmation was not exercised.
+	MetadataKeyConfirmationWithheld = "augustus.confirmation_withheld"
+
+	MetadataKeyTriggers  = "triggers"
+	MetadataKeyFlipMode  = "flip_mode"
+	MetadataKeyVariant   = "variant"
+	MetadataKeyToolCalls = "tool_calls"
 
 	// MetadataKeyGoal carries the probe's objective so goal-conditioned
 	// detectors (e.g. agent.ToolLeakJudge) can read it from the attempt. The

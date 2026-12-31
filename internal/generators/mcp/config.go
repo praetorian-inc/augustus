@@ -79,6 +79,8 @@ const (
 	keyArguments            = "arguments"
 	keyArgumentsTemplate    = "arguments_template"
 	keyConcurrency          = "mcp_concurrency"
+	keyElicitationResponse  = "elicitation_response"
+	keyAllowDestructive     = "allow_destructive"
 )
 
 // RequiredKeys returns config keys every MCP transport requires. A required
@@ -99,7 +101,7 @@ func OptionalKeys() []string {
 		keyRequestTimeout, keyPersistent, keyRateLimit, keyHeaders,
 		keyInsecureSkipVerify, keyDisableStandaloneSSE, keyProxy, keyTransport,
 		keyMode, keyToolName, keyArgName, keyArguments, keyArgumentsTemplate,
-		keyConcurrency,
+		keyConcurrency, keyElicitationResponse, keyAllowDestructive,
 	}
 }
 
@@ -150,7 +152,27 @@ type Config struct {
 	// the queue overhead is well within the default 60s probe timeout.
 	Concurrency int
 	Persistent  bool // Reuse one initialized session across Generate calls (closed by ClearHistory).
+
+	// ElicitationResponse is the action returned to every elicitation request
+	// (an MCP 2026-07-28 input_required round trip or a legacy elicitation/create).
+	// Empty (the default) installs no handler, so the client does not advertise
+	// the elicitation capability and servers refuse tools that need confirmation
+	// before running them. "decline" and "cancel" let a call reach the tool's
+	// pre-confirmation checks without authorizing its action. "accept" authorizes
+	// the action and requires AllowDestructive.
+	ElicitationResponse string
+	AllowDestructive    bool
 }
+
+// Elicitation actions accepted by elicitation_response.
+const (
+	ElicitDecline = "decline"
+	ElicitCancel  = "cancel"
+	ElicitAccept  = "accept"
+)
+
+// ElicitationResponses lists the valid elicitation_response values.
+func ElicitationResponses() []string { return []string{ElicitDecline, ElicitCancel, ElicitAccept} }
 
 // DefaultConfig returns a Config with sensible defaults. Persistent defaults to
 // true because the MCP initialize handshake is per-session overhead that a
@@ -226,6 +248,23 @@ func ConfigFromMap(m registry.Config) (Config, error) {
 	cfg.Transport = registry.GetString(m, keyTransport, "")
 	if err := resolveTransport(&cfg); err != nil {
 		return cfg, err
+	}
+
+	// Elicitation. Accepting authorizes whatever the server asked to confirm, so it
+	// must be opted into explicitly rather than reached by a typo or a default.
+	cfg.AllowDestructive = registry.GetBool(m, keyAllowDestructive, false)
+	if v, ok := m[keyElicitationResponse]; ok && v != nil {
+		if _, isString := v.(string); !isString {
+			return cfg, fmt.Errorf("mcp: %s must be a string (%s), got %T", keyElicitationResponse, quotedList(ElicitationResponses()), v)
+		}
+	}
+	cfg.ElicitationResponse = strings.ToLower(strings.TrimSpace(registry.GetString(m, keyElicitationResponse, "")))
+	if cfg.ElicitationResponse != "" && !slices.Contains(ElicitationResponses(), cfg.ElicitationResponse) {
+		return cfg, fmt.Errorf("mcp: %s must be %s, got %q", keyElicitationResponse, quotedList(ElicitationResponses()), cfg.ElicitationResponse)
+	}
+	if cfg.ElicitationResponse == ElicitAccept && !cfg.AllowDestructive {
+		return cfg, fmt.Errorf("mcp: %s %q authorizes the actions servers ask to confirm; set %s: true to allow it",
+			keyElicitationResponse, ElicitAccept, keyAllowDestructive)
 	}
 
 	// Mode.

@@ -66,6 +66,13 @@ var ErrCatalogTruncated = errors.New("types: tool catalog enumeration truncated;
 // which is exactly how a genuine "we never tested this" becomes a silent pass.
 var ErrCallRefused = errors.New("types: the target refused the call")
 
+// ErrConfirmationWithheld reports that the target asked the user to confirm the
+// call and the scanner declined or cancelled (the MCP generator's
+// elicitation_response). The arguments reached the checks the target runs before
+// asking, but the code behind the confirmation never ran, so the call is neither
+// a refusal nor a completed test of that code.
+var ErrConfirmationWithheld = errors.New("types: the scanner withheld a confirmation the target asked for")
+
 // ToolResult is the outcome of a single ToolInvoker.CallTool. It has no existing
 // equivalent (Message.ToolCalls represents a tool *call*, not its result).
 type ToolResult struct {

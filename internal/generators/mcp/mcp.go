@@ -46,6 +46,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -88,6 +89,11 @@ type MCP struct {
 
 	rawMu       sync.Mutex
 	lastRawResp []byte
+
+	// legacyWithheld counts confirmations withheld through legacy
+	// elicitation/create requests, which carry no link to the call that caused
+	// them; CallTool compares it across a call (see answerElicitation).
+	legacyWithheld atomic.Int64
 
 	// detectedMu guards detected, the transport auto-detection settled on
 	// (recorded for diagnostics; empty until an "auto" connect succeeds).
@@ -282,7 +288,7 @@ func (m *MCP) connectTransport(ctx context.Context, transport mcpsdk.Transport) 
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{
 		Name:    m.cfg.ClientName,
 		Version: m.cfg.ClientVersion,
-	}, nil)
+	}, m.clientOptions())
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 
@@ -315,6 +321,17 @@ func (m *MCP) connectTransport(ctx context.Context, transport mcpsdk.Transport) 
 		<-ch
 		return nil, nil, fmt.Errorf("mcp: connect to %s cancelled: %w", m.target(), ctx.Err())
 	}
+}
+
+// clientOptions returns the SDK client options, or nil when none are needed. An
+// elicitation handler makes the client advertise the elicitation capability; the
+// SDK then answers input_required results (2026-07-28) and elicitation/create
+// requests (earlier revisions) through it and retries the original call.
+func (m *MCP) clientOptions() *mcpsdk.ClientOptions {
+	if m.cfg.ElicitationResponse == "" {
+		return nil
+	}
+	return &mcpsdk.ClientOptions{ElicitationHandler: m.answerElicitation}
 }
 
 // connectAuto probes the HTTP(S) endpoint and returns the first transport whose
@@ -635,6 +652,8 @@ func (m *MCP) CallTool(ctx context.Context, name string, args map[string]any) (t
 	err := m.withSession(ctx, func(ctx context.Context, sess *mcpsdk.ClientSession) error {
 		callCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
 		defer cancel()
+		callCtx, mark := withWithheldMark(callCtx)
+		legacyBefore := m.legacyWithheld.Load()
 		result, err := sess.CallTool(callCtx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
 		if err != nil {
 			return fmt.Errorf("mcp: tools/call %q failed: %w", name, mcpprobe.ClassifyCallError(err))
@@ -643,6 +662,15 @@ func (m *MCP) CallTool(ctx context.Context, name string, args map[string]any) (t
 		m.rawMu.Lock()
 		m.lastRawResp = raw
 		m.rawMu.Unlock()
+		// A confirmation the scanner declined or cancelled means the code behind
+		// it never ran, so the call is reported as such instead of as a result.
+		action := mark.get()
+		if action == "" && m.legacyWithheld.Load() != legacyBefore {
+			action = m.cfg.ElicitationResponse
+		}
+		if action != "" {
+			return fmt.Errorf("mcp: tools/call %q: %w (elicitation_response %q)", name, types.ErrConfirmationWithheld, action)
+		}
 		out = types.ToolResult{Text: contentText(result.Content), Raw: raw, IsError: result.IsError}
 		return nil
 	})

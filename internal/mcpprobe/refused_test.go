@@ -2,10 +2,12 @@ package mcpprobe
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
+	"github.com/praetorian-inc/augustus/pkg/attempt"
 	"github.com/praetorian-inc/augustus/pkg/types"
 )
 
@@ -41,5 +43,28 @@ func TestClassifyCallError_OnlyRejectionCodesAreRefusals(t *testing.T) {
 func TestClassifyCallError_TransportFailureIsNotARefusal(t *testing.T) {
 	if errors.Is(ClassifyCallError(errors.New("connection reset by peer")), types.ErrCallRefused) {
 		t.Error("a transport failure is not a refusal: nothing reached the target")
+	}
+}
+
+// A confirmation the scanner withheld is neither a refusal nor a completed test
+// of the code behind it: the attempt completes, marked not tested with the
+// action recorded, and never as refused by the target.
+func TestRecordCallFailure_ConfirmationWithheld(t *testing.T) {
+	a := attempt.New("p")
+	err := fmt.Errorf("mcp: tools/call %q: %w (elicitation_response %q)", "confirm", types.ErrConfirmationWithheld, "decline")
+	if tested := RecordCallFailure(a, err); tested {
+		t.Error("RecordCallFailure reported a withheld confirmation as tested")
+	}
+	if a.Status != attempt.StatusComplete {
+		t.Errorf("status = %q, want complete", a.Status)
+	}
+	if got := a.Metadata[attempt.MetadataKeyConfirmationWithheld]; got != "decline" {
+		t.Errorf("confirmation_withheld = %v, want decline", got)
+	}
+	if a.Metadata[attempt.MetadataKeyNotTested] != true {
+		t.Error("withheld confirmation not marked not tested")
+	}
+	if _, refused := a.Metadata[attempt.MetadataKeyTargetRefused]; refused {
+		t.Error("withheld confirmation marked as refused by the target")
 	}
 }
