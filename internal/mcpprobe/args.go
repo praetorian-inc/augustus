@@ -111,7 +111,8 @@ func (benignFiller) Value(p toolsig.Param) (any, bool) {
 	if !p.Required {
 		return nil, false
 	}
-	return benignValue(p), true
+	v := benignValue(p)
+	return v, v != nil
 }
 
 // benignValue returns a harmless placeholder for a parameter. A declared enum
@@ -131,7 +132,11 @@ func benignValue(p toolsig.Param) any {
 	case "boolean":
 		return true
 	case "array":
-		return []any{}
+		arr, ok := toolsig.PlaceholderArray(p, func(t string) any { return benignValue(toolsig.Param{Type: t}) })
+		if !ok {
+			return nil // minimum above toolsig.MaxFillItems: leave it unresolved
+		}
+		return arr
 	case "object":
 		return map[string]any{}
 	default:

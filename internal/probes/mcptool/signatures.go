@@ -105,6 +105,8 @@ func paramInfoFrom(p toolsig.Param, toolDoc string) paramInfo {
 		path:       p.Path,
 		typ:        p.Type,
 		required:   p.Required,
+		items:      p.Items,
+		minItems:   p.MinItems,
 		candidates: candidates,
 	}
 }
@@ -175,7 +177,8 @@ func (f probeFiller) Value(p toolsig.Param) (any, bool) {
 	if !f.invented {
 		return nil, false
 	}
-	return placeholderValue(pi), true
+	v := placeholderValue(pi)
+	return v, v != nil
 }
 
 // chain is the value chain used to prepare a call.
