@@ -33,7 +33,7 @@ func WriteJSONL(outputPath string, attempts []*attempt.Attempt) (err error) {
 	}
 
 	// Create output file
-	file, err := os.Create(outputPath)
+	file, err := createReportFile(outputPath)
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
