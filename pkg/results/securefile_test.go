@@ -13,37 +13,8 @@ import (
 	"github.com/praetorian-inc/augustus/pkg/attempt"
 )
 
-func TestCreateReportFileOwnerOnly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX file modes do not apply on Windows")
-	}
-	path := filepath.Join(t.TempDir(), "report.jsonl")
-	// Pre-existing world-readable file must be tightened, not kept.
-	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f, err := createReportFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("report file mode = %o, want 600", got)
-	}
-}
-
-func TestReportWritersOwnerOnly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX file modes do not apply on Windows")
-	}
-
-	sample := &attempt.Attempt{
+func sampleReportAttempt() *attempt.Attempt {
+	return &attempt.Attempt{
 		Probe:     "test.Probe",
 		Detector:  "always.Pass",
 		Prompt:    "prompt",
@@ -52,6 +23,49 @@ func TestReportWritersOwnerOnly(t *testing.T) {
 		Timestamp: time.Now(),
 		Status:    attempt.StatusComplete,
 	}
+}
+
+func TestCreateReportFileOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes do not apply on Windows")
+	}
+
+	path := filepath.Join(t.TempDir(), "report.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o644))
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	f, err := createReportFile(path)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "report file mode = %o, want 600", info.Mode().Perm())
+	assert.Zero(t, info.Size())
+}
+
+func TestCreateReportFileDevNull(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes do not apply on Windows")
+	}
+
+	t.Run("createReportFile", func(t *testing.T) {
+		f, err := createReportFile(os.DevNull)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	})
+
+	t.Run("WriteJSONL", func(t *testing.T) {
+		require.NoError(t, WriteJSONL(os.DevNull, []*attempt.Attempt{sampleReportAttempt()}))
+	})
+}
+
+func TestReportWritersOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes do not apply on Windows")
+	}
+
+	sample := sampleReportAttempt()
 
 	writers := []struct {
 		name     string
